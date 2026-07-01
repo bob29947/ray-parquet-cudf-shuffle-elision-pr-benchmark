@@ -92,6 +92,10 @@ class ProvenanceTest(unittest.TestCase):
             site = prefix / "lib" / "python3.11" / "site-packages"
             site.mkdir(parents=True)
             attrs = _FakeDistribution(site, "attrs", "1.0")
+            ray = _FakeDistribution(site, "ray", "3.0.0")
+            vendored = _FakeDistribution(
+                site / "ray" / "thirdparty_files", "colorama", "0.4.6"
+            )
             lock = prefix / "runtime.lock"
             lock.write_text(
                 f"attrs==1.0 --hash=sha256:{'a' * 64}\n"
@@ -100,7 +104,7 @@ class ProvenanceTest(unittest.TestCase):
             self.assertEqual(parsed["attrs"]["version"], "1.0")
             with patch(
                 "benchmark.provenance.importlib.metadata.distributions",
-                return_value=[attrs],
+                return_value=[attrs, ray, vendored],
             ):
                 result = validate_pip_environment_against_lock(lock, prefix)
             self.assertEqual(result["count"], 1)

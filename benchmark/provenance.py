@@ -348,7 +348,14 @@ def validate_pip_environment_against_lock(
     conda_owned = _conda_owned_distribution_paths(environment_prefix)
     conda_names = _conda_package_names(environment_prefix)
     installed: dict[str, dict[str, str]] = {}
-    for distribution in importlib.metadata.distributions():
+    distributions = list(importlib.metadata.distributions())
+    ray_package_roots = {
+        Path(distribution.locate_file("ray")).resolve()
+        for distribution in distributions
+        if normalize_distribution_name(str(distribution.metadata.get("Name") or ""))
+        == "ray"
+    }
+    for distribution in distributions:
         raw_name = distribution.metadata.get("Name")
         if not raw_name:
             raise RuntimeError(f"installed distribution has no Name metadata: {distribution}")
@@ -356,6 +363,14 @@ def validate_pip_environment_against_lock(
         if name == "ray":
             continue
         distribution_path = Path(getattr(distribution, "_path", "")).resolve()
+        if any(
+            distribution_path.is_relative_to(ray_root)
+            for ray_root in ray_package_roots
+        ):
+            # Ray intentionally vendors psutil/colorama (with their dist-info)
+            # beneath ``ray/thirdparty_files``. The Ray wheel archive hash covers
+            # these payloads; they aren't independent environment dependencies.
+            continue
         installer = (distribution.read_text("INSTALLER") or "").strip().lower()
         if (
             distribution_path in conda_owned
