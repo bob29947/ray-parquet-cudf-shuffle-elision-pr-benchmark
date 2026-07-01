@@ -306,10 +306,16 @@ def _distribution_content_sha256(distribution: Any) -> str:
     digest = hashlib.sha256()
     files_hashed = 0
     for relative in sorted(distribution.files or (), key=str):
-        if Path(str(relative)).name == "RECORD":
+        relative_path = Path(str(relative))
+        if relative_path.name == "RECORD":
             # pip rewrites RECORD with hashes of prefix-specific console
             # scripts. We hash the installed in-environment payloads directly
             # and intentionally exclude this derived manifest.
+            continue
+        if relative_path.suffix == ".pyc" or "__pycache__" in relative_path.parts:
+            # Bytecode embeds the absolute installation prefix in ``co_filename``.
+            # It is derived from the locked source payload and must not make two
+            # otherwise identical cloned environments compare different.
             continue
         path = Path(distribution.locate_file(relative)).resolve()
         try:

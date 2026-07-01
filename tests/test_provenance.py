@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from benchmark.provenance import (
     _archive_sha256_from_direct_url,
+    _distribution_content_sha256,
     conda_package_fingerprint,
     discover_parquet_files,
     parse_hashed_runtime_lock,
@@ -44,6 +45,20 @@ class _FakeDistribution:
 
 
 class ProvenanceTest(unittest.TestCase):
+    def test_distribution_payload_hash_ignores_prefix_specific_bytecode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory)
+            distribution = _FakeDistribution(site, "attrs", "1.0")
+            bytecode = site / "attrs" / "__pycache__" / "__init__.cpython-311.pyc"
+            bytecode.parent.mkdir()
+            bytecode.write_bytes(b"prefix-one")
+            distribution.files.append(bytecode.relative_to(site))
+
+            first = _distribution_content_sha256(distribution)
+            bytecode.write_bytes(b"different-prefix")
+
+            self.assertEqual(first, _distribution_content_sha256(distribution))
+
     def test_explicit_conda_lock_must_match_every_installed_record(self):
         with tempfile.TemporaryDirectory() as directory:
             prefix = Path(directory)
