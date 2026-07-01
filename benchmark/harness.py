@@ -165,6 +165,22 @@ def _clean_environment(python: Path) -> dict[str, str]:
     return environment
 
 
+def _create_short_ray_alias(
+    target: Path, trial_id: str, *, alias_root: Path = Path("/tmp")
+) -> Path:
+    """Create a short pathname to artifact-backed storage for Ray sockets."""
+    suffix = hashlib.sha256(f"{target.resolve()}\0{trial_id}".encode()).hexdigest()[:16]
+    alias = alias_root / f"ray-bench-{suffix}"
+    if alias.is_symlink():
+        if alias.resolve() != target.resolve():
+            raise RuntimeError(f"stale Ray temp alias points elsewhere: {alias}")
+        alias.unlink()
+    elif alias.exists():
+        raise RuntimeError(f"Ray temp alias path is not a symlink: {alias}")
+    alias.symlink_to(target, target_is_directory=True)
+    return alias
+
+
 def _run_trial(
     *,
     python: Path,
@@ -189,6 +205,7 @@ def _run_trial(
         shutil.rmtree(ray_temp)
     process_temp = ray_temp / "process-tmp"
     process_temp.mkdir(parents=True)
+    ray_alias = _create_short_ray_alias(ray_temp, trial_id)
     result_path = results / f"{trial_id}.json"
     result_path.unlink(missing_ok=True)
     argv_sha256 = hashlib.sha256(
@@ -207,21 +224,24 @@ def _run_trial(
             "BENCH_ENVIRONMENT_LOCK_SHA256": environment_lock_sha256,
             "BENCH_RUNTIME_LOCK_PATH": str(runtime_lock_path),
             "BENCH_RUNTIME_LOCK_SHA256": runtime_lock_sha256,
-            "BENCH_RAY_TEMP_PATH": str(ray_temp),
+            "BENCH_RAY_TEMP_PATH": str(ray_alias),
             "BENCH_APPLICATION_ARGV_SHA256": argv_sha256,
             "CUDA_VISIBLE_DEVICES": gpu_devices,
-            "TMPDIR": str(process_temp),
-            "TEMP": str(process_temp),
-            "TMP": str(process_temp),
+            "TMPDIR": str(ray_alias / "process-tmp"),
+            "TEMP": str(ray_alias / "process-tmp"),
+            "TMP": str(ray_alias / "process-tmp"),
         }
     )
-    completed = subprocess.run(
-        [str(python), *argv],
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        completed = subprocess.run(
+            [str(python), *argv],
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    finally:
+        ray_alias.unlink(missing_ok=True)
     (logs / f"{trial_id}.stdout.log").write_text(completed.stdout)
     (logs / f"{trial_id}.stderr.log").write_text(completed.stderr)
     ray_log_source = ray_temp / "session" / "session_latest" / "logs"

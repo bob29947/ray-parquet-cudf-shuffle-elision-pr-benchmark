@@ -221,20 +221,26 @@ def _required_environment(name: str) -> str:
 
 
 def prepare_ray_storage(path: str | Path) -> dict[str, object]:
-    root = Path(path).expanduser().resolve()
+    # Preserve a short symlink spelling for Ray's AF_UNIX socket paths while
+    # validating and recording the real storage target on the large artifact
+    # filesystem. Resolving ``root`` before passing it to Ray can exceed Linux's
+    # 107-byte socket-path limit even when the underlying filesystem is valid.
+    root = Path(path).expanduser().absolute()
     root.mkdir(parents=True, exist_ok=True)
-    usage = shutil.disk_usage(root)
+    resolved_root = root.resolve()
+    usage = shutil.disk_usage(resolved_root)
     if usage.free < MIN_RAY_TEMP_FREE_BYTES:
         raise RuntimeError(
             "Ray temp/spill filesystem has insufficient free space: "
-            f"{usage.free} < {MIN_RAY_TEMP_FREE_BYTES} bytes at {root}"
+            f"{usage.free} < {MIN_RAY_TEMP_FREE_BYTES} bytes at {resolved_root}"
         )
     session = root / "session"
     spill = root / "spill"
     session.mkdir()
     spill.mkdir()
     return {
-        "root": str(root),
+        "root": str(resolved_root),
+        "socket_alias": str(root),
         "session": str(session),
         "spill": str(spill),
         "free_bytes_before": usage.free,

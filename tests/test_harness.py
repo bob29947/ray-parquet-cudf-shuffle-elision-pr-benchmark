@@ -115,6 +115,7 @@ class HarnessTest(unittest.TestCase):
 
             def run(command, *, env, **kwargs):
                 observed.update(env)
+                observed["resolved_tmpdir"] = str(Path(env["TMPDIR"]).resolve())
                 result = Path(env["BENCH_RESULT_PATH"])
                 result.parent.mkdir(parents=True, exist_ok=True)
                 result.write_text('{"status": "success"}\n')
@@ -148,7 +149,11 @@ class HarnessTest(unittest.TestCase):
             self.assertTrue(
                 (root / "artifacts" / "logs" / "ray" / "test-trial" / "raylet.out").is_file()
             )
-            self.assertTrue(observed["TMPDIR"].startswith(str(root / "artifacts")))
+            self.assertTrue(observed["BENCH_RAY_TEMP_PATH"].startswith("/tmp/ray-bench-"))
+            self.assertTrue(
+                observed["resolved_tmpdir"].startswith(str(root / "artifacts"))
+            )
+            self.assertFalse(Path(observed["BENCH_RAY_TEMP_PATH"]).exists())
 
     def test_trial_environment_uses_supplied_python_prefix(self):
         environment = _clean_environment(Path("/opt/benchmark-base/bin/python"))

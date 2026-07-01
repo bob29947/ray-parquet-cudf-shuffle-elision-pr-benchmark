@@ -85,8 +85,6 @@ conda create -y --prefix .envs/optimized \
 .envs/optimized/bin/python -m pip install --no-deps --force-reinstall \
   /absolute/path/to/optimized-ray.whl
 
-.envs/base/bin/python -m pip check
-.envs/optimized/bin/python -m pip check
 ```
 
 Install each Ray wheel directly from its local archive so PEP 610
@@ -95,6 +93,9 @@ Conda record matches the explicit lock URL and MD5, validates the complete set
 of non-Conda/non-Ray distributions against the pip lock, content-hashes those
 installed package payloads, and checks the runtime Ray commit and wheel archive
 hash in every trial. Merely passing wheel and lock filenames is insufficient.
+`pip check` is not a valid gate for this Conda RAPIDS stack because pip cannot
+see Conda's `libcudf`, `librmm`, `libucxx`, or CUDA-build package names; the
+explicit-record validation plus real cuDF/CuPy/MPF imports are used instead.
 
 ## Fixed benchmark envelope
 
@@ -107,8 +108,9 @@ Choose four idle V100s and pass their host indices. Both arms receive the same
 `CUDA_VISIBLE_DEVICES` value.
 
 Ray's session, object-spill, and inherited process-temp directories are created
-per trial under `artifact-root/ray-runtime`, never under the nearly-full system
-`/tmp`. The app requires at least 128 GiB free on that filesystem. Ray logs are copied to
+per trial under `artifact-root/ray-runtime`; only a short-lived `/tmp` symlink is
+used to keep Ray's AF_UNIX socket names below Linux's 107-byte limit. All bytes
+remain on the artifact filesystem, which must have at least 128 GiB free. Ray logs are copied to
 `artifact-root/logs/ray`; successful session/spill directories are removed,
 while failed-trial directories are retained for diagnosis.
 

@@ -26,6 +26,22 @@ class AppConfigTest(unittest.TestCase):
             self.assertTrue(Path(storage["session"]).is_dir())
             self.assertTrue(Path(storage["spill"]).is_dir())
 
+    def test_ray_temp_preserves_short_symlink_for_socket_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "a-very-long-artifact-storage-target"
+            target.mkdir()
+            alias = root / "short"
+            alias.symlink_to(target, target_is_directory=True)
+            with patch(
+                "benchmark_app.shutil.disk_usage",
+                return_value=shutil._ntuple_diskusage(10**15, 1, 10**15),
+            ):
+                storage = prepare_ray_storage(alias)
+            self.assertEqual(storage["socket_alias"], str(alias.absolute()))
+            self.assertTrue(storage["session"].startswith(str(alias.absolute())))
+            self.assertEqual(storage["root"], str(target.resolve()))
+
     def test_ray_temp_rejects_nearly_full_filesystem(self):
         with tempfile.TemporaryDirectory() as directory:
             usage = shutil._ntuple_diskusage(
