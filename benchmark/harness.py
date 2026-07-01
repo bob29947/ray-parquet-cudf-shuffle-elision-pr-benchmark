@@ -181,6 +181,19 @@ def _create_short_ray_alias(
     return alias
 
 
+def _ray_log_source(ray_temp: Path) -> Path | None:
+    """Locate the real Ray session after its short socket alias is removed."""
+    session_root = ray_temp / "session"
+    sessions = [
+        path
+        for path in session_root.glob("session_*")
+        if path.is_dir() and not path.is_symlink()
+    ]
+    if not sessions:
+        return None
+    return max(sessions, key=lambda path: path.stat().st_mtime_ns) / "logs"
+
+
 def _run_trial(
     *,
     python: Path,
@@ -244,8 +257,8 @@ def _run_trial(
         ray_alias.unlink(missing_ok=True)
     (logs / f"{trial_id}.stdout.log").write_text(completed.stdout)
     (logs / f"{trial_id}.stderr.log").write_text(completed.stderr)
-    ray_log_source = ray_temp / "session" / "session_latest" / "logs"
-    if ray_log_source.is_dir():
+    ray_log_source = _ray_log_source(ray_temp)
+    if ray_log_source is not None and ray_log_source.is_dir():
         shutil.copytree(
             ray_log_source,
             logs / "ray" / trial_id,
