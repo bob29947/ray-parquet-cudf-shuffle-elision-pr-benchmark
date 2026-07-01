@@ -1,0 +1,17 @@
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.venv*/
+.envs/
+.worktrees/
+.build/
+.bazel-disk-cache/
+.pip-cache/
+.uv-cache/
+.tmp/
+wheels/
+logs/
+results/
+outputs/
+artifacts/
+*.whl
