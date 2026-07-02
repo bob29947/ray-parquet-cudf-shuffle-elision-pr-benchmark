@@ -20,10 +20,19 @@ mapping, and returns the same number of rows. The sequence UDF orders rows by
 transaction time and then all twelve token columns, so hash, GPU, and range
 exchanges cannot change equal-timestamp results through incidental row order.
 
+“Same UDF” here means the same callable source, constructor, arguments, and
+application call on both Ray wheels. It does not mean the original notebook
+implementation. `build_sequences_gpu` declares an optional, side-effect-free
+partition-equivalent implementation on the callable itself. Stock Ray ignores
+that metadata and invokes the ordinary callable once per group. Modified Ray
+validates the contract and may invoke the declared equivalent once per sorted
+partition. The application still uses the normal `groupby(...).map_groups(...)`
+API and contains no version branch.
+
 ## Reproducible environment is mandatory
 
 `environment/rapids-25.12.yml` is only the reviewed solver input. The checked-in
-`environment/rapids-25.12-linux-64.explicit.txt` is the 189-package explicit
+`environment/rapids-25.12-linux-64.explicit.txt` is the 184-package explicit
 lock realized and GPU-smoke-tested on this CUDA 12/V100 host for cuDF 25.12,
 RAPIDS MPF 25.12, and UCXX 0.47. To reproduce or deliberately re-solve it:
 
@@ -149,7 +158,56 @@ runtime state; it does not claim a dropped operating-system page cache.
 Val and test each run base and optimized Ray under both shuffle configurations.
 Expected sequence counts are 614,874 train, 81,993 val, and 82,794 test.
 
-## Fail-closed acceptance
+## Measured full-train result
+
+The completed headline cohort used the full v3 train file: 191,957,576 input
+rows in 184 row groups on 64 CPU cores and four 32-GiB V100s. There are three
+fresh-runtime trials per arm. Brackets show min/max; speedup is the ratio of
+medians.
+
+| Metric | Base Ray | Modified Ray | Speedup |
+|---|---:|---:|---:|
+| Pipeline, fresh cohort | 74.200 s [72.785, 74.644] | 9.164 s [8.886, 9.352] | 8.10x |
+| Fresh-runtime end to end | 78.981 s [77.575, 79.567] | 13.964 s [13.733, 14.090] | 5.66x |
+| Pipeline after one full warmup (one pair) | 69.557 s | 8.586 s | 8.10x |
+
+This does **not** meet the 10x gate. At the base median, 10x requires modified
+Ray to reach at most 7.420 seconds; the measured median is 1.744 seconds above
+that threshold. The warm row is one pair, not a three-run median.
+
+All measured outputs contain exactly 614,874 `uint16[4096]` tensors and have
+canonical logical digest
+`b91b1825bacb10718a0a8aec60bc2087be3355451ea3a8df05480ea88e25a44b`.
+The selected modified plan contains only `ParquetRangeMapGroups` and `Write`:
+four task-backed ranges, `partition_v1`, no fallback, and no shuffle. It invokes
+the partition equivalent four times across 10,717 logical groups; it does not
+invoke the ordinary group UDF. Measured scan amplification is 1.0165 and range
+load skew is 1.0108.
+
+The paired source identities are:
+
+- application: `25c9c87cd3ba4b00182c56f322eefcada1588efbbda7c9543a1d5bbfa93d23f5`;
+- callable contract: `a2e3cd85b52b57bf8853b6094ae6b44be600376d6cb814565163293dc225c900`;
+- base Ray: `85bdbaa879fc6a78c5d80256bb677fe2fb297430`, wheel
+  `c6a1720530a61f75710ed1fba260d0d0befd2cf9b2e568c68a893c633d627245`;
+- measured modified Ray: `798b89e9cebeee55daa927f35b558415b15cefa3`, wheel
+  `343505a238393026b3b9fa0e0e02bf57644ae41c0e889afe3107ad2a8f26177f`.
+
+The feature branch subsequently added two non-fast-path compatibility commits:
+`5a9db085a4` moves a plain-function safety check ahead of experimental attribute
+reads, and `e4ce7408b2` preserves Ray's existing removal of a redundant
+repartition before ordinary hash `map_groups`. The exact-head wheel could not be
+rebuilt in this session because the official builder could not access the Docker
+daemon. Performance numbers therefore remain attributed to `798b89e9ce`, not
+the later head.
+
+The base GPU-shuffle control did not produce a timing: its four-rank UCXX pool
+timed out during `setup_root` after 120 seconds in the exact four-GPU resource
+envelope, before data processing. The 2x GPU gate is unevaluated. The reported
+artifact cohort validates train only; val and test were not rerun for this final
+configuration. See `REPORT.md` for the complete result boundary.
+
+## Harness acceptance contract
 
 The run fails unless:
 
@@ -163,12 +221,16 @@ The run fails unless:
   and all backends have the same canonical order-independent multiset digest;
 - warm median speedup is at least 10x over base hash and 2x over base GPU.
 
-There is no acceptance bypass. Raw logs, individual JSON results, output
+There is no acceptance bypass. A full canonical harness run returns nonzero
+unless every gate passes. Raw logs, individual JSON results, output
 inventories, structured physical-plan evidence, `summary.json`, and `REPORT.md`
 are retained. Output Parquet shards are digested and removed by default.
 
-The historical direct-actor 37.6x observation is reference-only and is never
-used as an acceptance baseline.
+The historical direct-actor 37.6x observation and approximately 3.03-second
+prewarmed direct-path stopwatch are reference-only. The latter excluded runtime
+startup, provenance, digest, and filesystem durability work and used an
+application-specific partition kernel. Neither is an acceptance baseline or a
+same-code Ray-backend result.
 
 ## Dependency-light tests
 
