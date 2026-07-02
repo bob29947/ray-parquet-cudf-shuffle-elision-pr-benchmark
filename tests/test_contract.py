@@ -10,6 +10,8 @@ from benchmark.contract import (
     SEP_TOKEN_ID,
     TOKEN_COLUMNS,
     OptimalCudfTokenizer,
+    build_sequences_gpu,
+    build_sequences_partition_gpu,
     build_sequences_reference,
     integer_mod_merchant_bucket,
 )
@@ -22,6 +24,19 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(len(TOKEN_COLUMNS), 12)
         self.assertEqual(OptimalCudfTokenizer.__ray_data_preserves_partitioning__, ("User",))
         self.assertEqual(OptimalCudfTokenizer.__call__.__ray_data_preserves_partitioning__, ("User",))
+        self.assertEqual(
+            build_sequences_gpu.__ray_data_map_groups_partition_protocol__,
+            {
+                "version": 1,
+                "batch_format": "cudf",
+                "side_effect_free": True,
+                "equivalent_to_per_group": True,
+            },
+        )
+        self.assertIs(
+            build_sequences_gpu.__ray_data_map_groups_partition__,
+            build_sequences_partition_gpu,
+        )
 
     def test_integer_mod_mapping_is_data_independent(self):
         values = np.array([-2001, -1, 0, 1, 2001])

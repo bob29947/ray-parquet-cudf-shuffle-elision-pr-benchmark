@@ -31,6 +31,8 @@ from benchmark.provenance import (
 
 
 FAST_PATH_CONFIG = "parquet_range_map_groups_enabled"
+MAP_GROUPS_PARTITION_CONFIG = "map_groups_partition_execution_enabled"
+PACKED_TENSOR_CONFIG = "parquet_write_packed_tensors"
 MIN_RAY_TEMP_FREE_BYTES = 128 * 1024**3
 
 
@@ -68,6 +70,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cluster-cpus", type=int, default=64)
     parser.add_argument("--cluster-gpus", type=int, default=4)
     parser.add_argument("--cpu-set", default="0-63")
+    parser.add_argument("--compression", choices=("none", "zstd"), default="zstd")
+    parser.add_argument("--compression-level", type=int, default=1)
     parser.add_argument("--warmup-runs", type=int, default=0)
     parser.add_argument("--measured-runs", type=int, default=1)
     args = parser.parse_args(argv)
@@ -85,6 +89,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--warmup-runs must be nonnegative")
     if args.num_cpus_per_worker <= 0 or args.num_gpus_per_worker <= 0:
         parser.error("worker resource values must be positive")
+    if args.compression_level < 0:
+        parser.error("--compression-level must be nonnegative")
     try:
         cpu_ids = parse_cpu_set(args.cpu_set)
     except ValueError as error:
@@ -107,6 +113,7 @@ def semantic_configuration(args: argparse.Namespace) -> dict[str, object]:
         "actors": args.actors,
         "num_partitions": args.num_partitions,
         "batch_size": args.batch_size,
+        "zero_copy_batch": {"map_batches": True, "map_groups": True},
         "num_cpus_per_worker": args.num_cpus_per_worker,
         "num_gpus_per_worker": args.num_gpus_per_worker,
         "cluster_cpus": args.cluster_cpus,
@@ -120,12 +127,18 @@ def semantic_configuration(args: argparse.Namespace) -> dict[str, object]:
         "output_dtype": "uint16",
         "writer": {
             "format": "parquet",
-            "compression": "zstd",
-            "compression_level": 1,
+            "compression": args.compression,
+            "compression_level": (
+                args.compression_level if args.compression != "none" else None
+            ),
             "use_dictionary": False,
             "write_statistics": False,
         },
-        "fast_path_config": {FAST_PATH_CONFIG: True},
+        "fast_path_config": {
+            FAST_PATH_CONFIG: True,
+            MAP_GROUPS_PARTITION_CONFIG: True,
+            PACKED_TENSOR_CONFIG: True,
+        },
     }
 
 
@@ -146,6 +159,8 @@ def configure_data_context(args: argparse.Namespace):
     if args.shuffle == "gpu":
         context.gpu_shuffle_num_actors = args.actors
     context.set_config(FAST_PATH_CONFIG, True)
+    context.set_config(MAP_GROUPS_PARTITION_CONFIG, True)
+    context.set_config(PACKED_TENSOR_CONFIG, True)
     return context
 
 
@@ -161,6 +176,7 @@ def build_pipeline(args: argparse.Namespace):
         compute=ray.data.ActorPoolStrategy(size=args.actors),
         num_cpus=args.num_cpus_per_worker,
         num_gpus=args.num_gpus_per_worker,
+        zero_copy_batch=True,
         udf_modifying_row_count=False,
     )
     return tokenized.groupby(
@@ -175,6 +191,7 @@ def build_pipeline(args: argparse.Namespace):
         compute=ray.data.TaskPoolStrategy(size=args.actors),
         num_cpus=args.num_cpus_per_worker,
         num_gpus=args.num_gpus_per_worker,
+        zero_copy_batch=True,
     )
 
 
@@ -183,14 +200,15 @@ def run_pipeline(
 ) -> dict[str, object]:
     started = time.perf_counter()
     dataset = build_pipeline(args)
-    dataset.write_parquet(
-        str(output),
-        mode="overwrite",
-        compression="zstd",
-        compression_level=1,
-        use_dictionary=False,
-        write_statistics=False,
-    )
+    writer_args = {
+        "mode": "overwrite",
+        "compression": None if args.compression == "none" else args.compression,
+        "use_dictionary": False,
+        "write_statistics": False,
+    }
+    if args.compression != "none":
+        writer_args["compression_level"] = args.compression_level
+    dataset.write_parquet(str(output), **writer_args)
     elapsed = time.perf_counter() - started
     stats = dataset.stats()
     output_files = file_inventory(output)
@@ -248,7 +266,9 @@ def prepare_ray_storage(path: str | Path) -> dict[str, object]:
     }
 
 
-def _validate_resources(args: argparse.Namespace, provenance: dict[str, object]) -> None:
+def _validate_resources(
+    args: argparse.Namespace, provenance: dict[str, object]
+) -> None:
     resources = provenance["resources"]
     expected_affinity = list(parse_cpu_set(args.cpu_set))
     if resources["cpu_affinity"] != expected_affinity:
@@ -268,7 +288,9 @@ def _validate_resources(args: argparse.Namespace, provenance: dict[str, object])
         raise RuntimeError(f"expected four visible GPU identifiers, got {visible}")
     gpu_inventory = resources["gpu_inventory"]
     if len(gpu_inventory) != args.cluster_gpus:
-        raise RuntimeError(f"expected four selected GPU inventory rows, got {gpu_inventory}")
+        raise RuntimeError(
+            f"expected four selected GPU inventory rows, got {gpu_inventory}"
+        )
     for gpu in gpu_inventory:
         if "V100" not in str(gpu["name"]) or int(gpu["memory_mib"]) < 32_000:
             raise RuntimeError(f"canonical benchmark requires 32-GiB V100 GPUs: {gpu}")
@@ -277,8 +299,12 @@ def _validate_resources(args: argparse.Namespace, provenance: dict[str, object])
 def main(argv: list[str] | None = None) -> int:
     process_started = time.perf_counter()
     args = parse_args(argv)
-    output_root = Path(_required_environment("BENCH_OUTPUT_PATH")).expanduser().resolve()
-    result_path = Path(_required_environment("BENCH_RESULT_PATH")).expanduser().resolve()
+    output_root = (
+        Path(_required_environment("BENCH_OUTPUT_PATH")).expanduser().resolve()
+    )
+    result_path = (
+        Path(_required_environment("BENCH_RESULT_PATH")).expanduser().resolve()
+    )
     expected_commit = _required_environment("BENCH_EXPECTED_RAY_COMMIT")
     expected_wheel_sha256 = _required_environment("BENCH_RAY_WHEEL_SHA256")
     environment_lock_path = _required_environment("BENCH_ENVIRONMENT_LOCK_PATH")
@@ -332,6 +358,9 @@ def main(argv: list[str] | None = None) -> int:
         "status": "running",
         "run_label": os.environ.get("BENCH_RUN_LABEL"),
         "application_source_sha256": sha256_file(Path(__file__)),
+        "application_contract_sha256": sha256_file(
+            Path(__file__).with_name("benchmark") / "contract.py"
+        ),
         "application_argv_sha256": application_argv_sha256,
         "semantic_configuration": config,
         "semantic_configuration_sha256": configuration_digest(config),

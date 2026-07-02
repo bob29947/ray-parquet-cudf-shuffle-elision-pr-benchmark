@@ -50,6 +50,7 @@ def _result(version, shuffle, phase, ordinal, elapsed, digest="same"):
         "trial_id": f"{shuffle}-{phase}-{ordinal:02d}-{version}",
         "semantic_configuration": {"shuffle": shuffle},
         "application_source_sha256": "application-source",
+        "application_contract_sha256": "application-contract",
         "application_argv_sha256": f"argv-{shuffle}-{phase}",
         "semantic_configuration_sha256": f"config-{shuffle}",
         "input_inventory_sha256": "input",

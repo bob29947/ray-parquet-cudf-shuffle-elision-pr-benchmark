@@ -270,6 +270,128 @@ class OptimalCudfTokenizer:
 OptimalCudfTokenizer.__call__.__ray_data_preserves_partitioning__ = ("User",)
 
 
+_SEQUENCE_SCATTER_KERNEL = None
+_PARTITION_SEQUENCE_SCATTER_KERNEL = None
+_SEQUENCE_SCATTER_SOURCE = r'''extern "C" __global__
+void scatter_sorted_tokens(
+    const unsigned short* tokens,
+    const int* order,
+    long long row_stride,
+    long long column_stride,
+    unsigned short* output,
+    int rows,
+    int sequence_length,
+    int chunk_size,
+    unsigned short bos,
+    unsigned short eos,
+    unsigned short sep
+) {
+    int row = blockDim.x * blockIdx.x + threadIdx.x;
+    if (row >= rows) return;
+
+    int source_row = order[row];
+    int sequence = row / chunk_size;
+    int position = row - sequence * chunk_size;
+    long long output_offset =
+        ((long long)sequence) * sequence_length + 1 +
+        ((long long)position) * 13;
+
+    #pragma unroll
+    for (int token = 0; token < 12; ++token) {
+        output[output_offset + token] = tokens[
+            ((long long)source_row) * row_stride +
+            ((long long)token) * column_stride
+        ];
+    }
+    output[output_offset + 12] =
+        (position == chunk_size - 1 || row == rows - 1) ? eos : sep;
+    if (position == 0) {
+        output[((long long)sequence) * sequence_length] = bos;
+    }
+}
+'''
+
+_PARTITION_SEQUENCE_SCATTER_SOURCE = r'''extern "C" __global__
+void scatter_segmented_tokens(
+    const unsigned short* tokens,
+    long long row_stride,
+    long long column_stride,
+    const int* boundaries,
+    const long long* sequence_offsets,
+    unsigned short* output,
+    int groups,
+    int sequence_length,
+    int chunk_size,
+    int initialize_final_tail,
+    unsigned short pad,
+    unsigned short bos,
+    unsigned short eos,
+    unsigned short sep
+) {
+    int group = blockIdx.x;
+    if (group >= groups) return;
+
+    int begin = boundaries[group];
+    int end = boundaries[group + 1];
+    int count = end - begin;
+    long long first_sequence = sequence_offsets[group];
+
+    if (initialize_final_tail) {
+        int final_rows = (count - 1) % chunk_size + 1;
+        int final_used = 1 + final_rows * 13;
+        long long final_sequence = sequence_offsets[group + 1] - 1;
+        long long final_offset = final_sequence * sequence_length;
+        for (int position = final_used + threadIdx.x;
+             position < sequence_length;
+             position += blockDim.x) {
+            output[final_offset + position] = pad;
+        }
+        __syncthreads();
+    }
+
+    for (int row = begin + threadIdx.x; row < end; row += blockDim.x) {
+        int local_row = row - begin;
+        int local_sequence = local_row / chunk_size;
+        int position = local_row - local_sequence * chunk_size;
+        long long sequence = first_sequence + local_sequence;
+        long long output_offset =
+            sequence * sequence_length + 1 + ((long long)position) * 13;
+
+        #pragma unroll
+        for (int token = 0; token < 12; ++token) {
+            output[output_offset + token] = tokens[
+                ((long long)row) * row_stride +
+                ((long long)token) * column_stride
+            ];
+        }
+        output[output_offset + 12] =
+            (position == chunk_size - 1 || row == end - 1) ? eos : sep;
+        if (position == 0) {
+            output[sequence * sequence_length] = bos;
+        }
+    }
+}
+'''
+
+
+def _get_sequence_scatter_kernel(cp):
+    global _SEQUENCE_SCATTER_KERNEL
+    if _SEQUENCE_SCATTER_KERNEL is None:
+        _SEQUENCE_SCATTER_KERNEL = cp.RawKernel(
+            _SEQUENCE_SCATTER_SOURCE, "scatter_sorted_tokens"
+        )
+    return _SEQUENCE_SCATTER_KERNEL
+
+
+def _get_partition_sequence_scatter_kernel(cp):
+    global _PARTITION_SEQUENCE_SCATTER_KERNEL
+    if _PARTITION_SEQUENCE_SCATTER_KERNEL is None:
+        _PARTITION_SEQUENCE_SCATTER_KERNEL = cp.RawKernel(
+            _PARTITION_SEQUENCE_SCATTER_SOURCE, "scatter_segmented_tokens"
+        )
+    return _PARTITION_SEQUENCE_SCATTER_KERNEL
+
+
 def build_sequences_gpu(
     group,
     *,
@@ -290,7 +412,6 @@ def build_sequences_gpu(
     if rows == 0:
         return {"input_ids": np.zeros((0, sequence_length), dtype=np.uint16)}
 
-    transaction_order = group["txn_order"].astype("int64").to_cupy()
     unsorted_tokens = group[list(TOKEN_COLUMNS)].to_cupy().astype(
         cp.uint16, copy=False
     )
@@ -298,36 +419,192 @@ def build_sequences_gpu(
     # with an equal timestamp. Make the UDF's ordering structural: time first,
     # followed by token_00 .. token_11. Rows equal on every key are identical
     # transactions for sequence construction and can be interchanged safely.
-    sort_keys = cp.stack(
-        [unsorted_tokens[:, index] for index in reversed(range(len(TOKEN_COLUMNS)))]
-        + [transaction_order],
-        axis=0,
-    )
-    order = cp.lexsort(sort_keys)
-    tokens = unsorted_tokens[order]
+    if str(group["txn_order"].dtype) == "int64" and all(
+        str(group[column].dtype) == "uint16" for column in TOKEN_COLUMNS
+    ):
+        # libcudf sorts the existing typed columns directly. The previous
+        # CuPy path stacked thirteen keys into one int64 matrix first, which
+        # expanded every uint16 token key fourfold and dominated small-group
+        # execution time.
+        order = group.argsort(by=["txn_order", *TOKEN_COLUMNS])
+    else:
+        # Preserve the callable's historical coercion behavior for compatible
+        # non-native inputs. The tokenizer's declared output uses the fast
+        # int64/uint16 schema above.
+        transaction_order = group["txn_order"].astype("int64").to_cupy()
+        sort_keys = cp.stack(
+            [
+                unsorted_tokens[:, index]
+                for index in reversed(range(len(TOKEN_COLUMNS)))
+            ]
+            + [transaction_order],
+            axis=0,
+        )
+        order = cp.lexsort(sort_keys).astype(cp.int32, copy=False)
 
     sequence_count = (rows + chunk_size - 1) // chunk_size
-    output = cp.full(
-        (sequence_count, sequence_length), PAD_TOKEN_ID, dtype=cp.uint16
+    packed_length = 1 + chunk_size * (len(TOKEN_COLUMNS) + 1)
+    if packed_length == sequence_length:
+        # Every complete sequence is overwritten by the scatter. Initialize
+        # only the unused tail of the final partial sequence.
+        output = cp.empty((sequence_count, sequence_length), dtype=cp.uint16)
+        final_rows = (rows - 1) % chunk_size + 1
+        final_used = 1 + final_rows * (len(TOKEN_COLUMNS) + 1)
+        if final_used < sequence_length:
+            output[-1, final_used:] = PAD_TOKEN_ID
+    else:
+        # Non-default sequence widths contain padding after every chunk.
+        output = cp.full(
+            (sequence_count, sequence_length), PAD_TOKEN_ID, dtype=cp.uint16
+        )
+
+    scatter = _get_sequence_scatter_kernel(cp)
+    blocks = (rows + 255) // 256
+    scatter(
+        (blocks,),
+        (256,),
+        (
+            unsorted_tokens,
+            order,
+            np.int64(unsorted_tokens.strides[0] // unsorted_tokens.itemsize),
+            np.int64(unsorted_tokens.strides[1] // unsorted_tokens.itemsize),
+            output,
+            np.int32(rows),
+            np.int32(sequence_length),
+            np.int32(chunk_size),
+            np.uint16(BOS_TOKEN_ID),
+            np.uint16(EOS_TOKEN_ID),
+            np.uint16(SEP_TOKEN_ID),
+        ),
     )
-    output[:, 0] = BOS_TOKEN_ID
-    row_position = cp.arange(rows, dtype=cp.int64)
-    sequence_index = row_position // chunk_size
-    position_in_sequence = row_position % chunk_size
-    base = 1 + position_in_sequence * (len(TOKEN_COLUMNS) + 1)
-    destinations = (
-        sequence_index[:, None] * sequence_length
-        + base[:, None]
-        + cp.arange(len(TOKEN_COLUMNS), dtype=cp.int64)[None, :]
-    )
-    flat = output.reshape(-1)
-    flat[destinations.reshape(-1)] = tokens.reshape(-1)
-    separators = sequence_index * sequence_length + base + len(TOKEN_COLUMNS)
-    flat[separators] = SEP_TOKEN_ID
-    last = position_in_sequence == chunk_size - 1
-    last[-1] = True
-    flat[separators[last]] = EOS_TOKEN_ID
     return {"input_ids": cp.asnumpy(output)}
+
+
+def build_sequences_partition_gpu(
+    batch,
+    context,
+    *,
+    sequence_length: int = SEQUENCE_LENGTH,
+    chunk_size: int = SEQUENCE_CHUNK_SIZE,
+):
+    """Apply ``build_sequences_gpu`` to a sorted partition in one GPU call.
+
+    Ray supplies immutable group boundaries through the experimental partition
+    execution protocol. Stock Ray ignores this callable and continues to invoke
+    ``build_sequences_gpu`` once per group, so both versions run the same public
+    application source and arguments.
+    """
+    import cudf
+    import cupy as cp
+    import pylibcudf as plc
+
+    if sequence_length < 2:
+        raise ValueError("sequence_length must be at least 2")
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    if 1 + chunk_size * (len(TOKEN_COLUMNS) + 1) > sequence_length:
+        raise ValueError("chunk_size does not fit in sequence_length")
+
+    boundaries = np.asarray(context.input_group_boundaries, dtype=np.int64)
+    if boundaries.ndim != 1 or not len(boundaries):
+        raise ValueError("partition group boundaries must be a nonempty vector")
+    if boundaries[0] != 0 or boundaries[-1] != len(batch):
+        raise ValueError(
+            "partition group boundaries must span the complete input batch"
+        )
+    if len(boundaries) > 1 and np.any(boundaries[1:] <= boundaries[:-1]):
+        raise ValueError("partition group boundaries must be strictly increasing")
+    num_groups = len(boundaries) - 1
+    if int(context.num_groups) != num_groups:
+        raise ValueError(
+            "partition context group count does not match its boundaries"
+        )
+    if num_groups == 0:
+        return {"input_ids": np.zeros((0, sequence_length), dtype=np.uint16)}
+    if len(batch) > np.iinfo(np.int32).max:
+        raise ValueError("partition execution supports at most INT32_MAX input rows")
+
+    native_schema = str(batch["txn_order"].dtype) == "int64" and all(
+        str(batch[column].dtype) == "uint16" for column in TOKEN_COLUMNS
+    )
+    if not native_schema:
+        # This is outside the declared tokenizer schema. Preserve ordinary
+        # map_groups coercion and iterator behavior instead of changing values.
+        def iter_groups():
+            for start, end in zip(boundaries[:-1], boundaries[1:]):
+                yield build_sequences_gpu(
+                    batch.iloc[int(start) : int(end)],
+                    sequence_length=sequence_length,
+                    chunk_size=chunk_size,
+                )
+
+        return iter_groups()
+
+    values, value_metadata = batch.loc[
+        :, list(TOKEN_COLUMNS)
+    ].to_pylibcudf(copy=False)
+    keys, _ = batch.loc[
+        :, ["txn_order", *TOKEN_COLUMNS]
+    ].to_pylibcudf(copy=False)
+    device_boundaries = cp.asarray(boundaries, dtype=cp.int32)
+    sorted_values = plc.sorting.segmented_sort_by_key(
+        values,
+        keys,
+        plc.Column.from_array(device_boundaries),
+        [plc.types.Order.ASCENDING] * (len(TOKEN_COLUMNS) + 1),
+        [plc.types.NullOrder.AFTER] * (len(TOKEN_COLUMNS) + 1),
+    )
+    sorted_tokens = cudf.DataFrame.from_pylibcudf(
+        sorted_values, value_metadata
+    ).to_cupy().astype(cp.uint16, copy=False)
+
+    counts = np.diff(boundaries)
+    sequence_counts = (counts + chunk_size - 1) // chunk_size
+    sequence_offsets = np.empty(num_groups + 1, dtype=np.int64)
+    sequence_offsets[0] = 0
+    np.cumsum(sequence_counts, out=sequence_offsets[1:])
+    output_rows = int(sequence_offsets[-1])
+    packed_length = 1 + chunk_size * (len(TOKEN_COLUMNS) + 1)
+    if packed_length == sequence_length:
+        output = cp.empty((output_rows, sequence_length), dtype=cp.uint16)
+        initialize_final_tail = 1
+    else:
+        output = cp.full(
+            (output_rows, sequence_length), PAD_TOKEN_ID, dtype=cp.uint16
+        )
+        initialize_final_tail = 0
+
+    scatter = _get_partition_sequence_scatter_kernel(cp)
+    scatter(
+        (num_groups,),
+        (256,),
+        (
+            sorted_tokens,
+            np.int64(sorted_tokens.strides[0] // sorted_tokens.itemsize),
+            np.int64(sorted_tokens.strides[1] // sorted_tokens.itemsize),
+            device_boundaries,
+            cp.asarray(sequence_offsets),
+            output,
+            np.int32(num_groups),
+            np.int32(sequence_length),
+            np.int32(chunk_size),
+            np.int32(initialize_final_tail),
+            np.uint16(PAD_TOKEN_ID),
+            np.uint16(BOS_TOKEN_ID),
+            np.uint16(EOS_TOKEN_ID),
+            np.uint16(SEP_TOKEN_ID),
+        ),
+    )
+    return {"input_ids": cp.asnumpy(output)}
+
+
+build_sequences_gpu.__ray_data_map_groups_partition_protocol__ = {
+    "version": 1,
+    "batch_format": "cudf",
+    "side_effect_free": True,
+    "equivalent_to_per_group": True,
+}
+build_sequences_gpu.__ray_data_map_groups_partition__ = build_sequences_partition_gpu
 
 
 def build_sequences_reference(

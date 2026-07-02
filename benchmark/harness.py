@@ -88,9 +88,7 @@ def validate_realized_environment_lock(path: str | Path) -> str:
         raise ValueError(f"realized environment lock does not exist: {lock_path}")
     text = lock_path.read_text()
     stripped_lines = [line.strip() for line in text.splitlines()]
-    meaningful = [
-        line for line in stripped_lines if line and not line.startswith("#")
-    ]
+    meaningful = [line for line in stripped_lines if line and not line.startswith("#")]
     if not meaningful or meaningful[0] != "@EXPLICIT":
         raise ValueError(
             "--environment-lock must be a realized `conda list --explicit` file; "
@@ -125,23 +123,41 @@ def application_argv(
     batch_size: int,
     warmup_runs: int,
     cpu_set: str = "0-63",
+    compression: str = "zstd",
+    compression_level: int = 1,
 ) -> list[str]:
     if shuffle not in SHUFFLES:
         raise ValueError(f"unknown shuffle: {shuffle}")
     return [
         str(app),
-        "--input", str(input_path),
-        "--shuffle", shuffle,
-        "--actors", str(actors),
-        "--num-partitions", str(actors),
-        "--batch-size", str(batch_size),
-        "--num-cpus-per-worker", "1",
-        "--num-gpus-per-worker", "1",
-        "--cluster-cpus", "64",
-        "--cluster-gpus", "4",
-        "--cpu-set", cpu_set,
-        "--warmup-runs", str(warmup_runs),
-        "--measured-runs", "1",
+        "--input",
+        str(input_path),
+        "--shuffle",
+        shuffle,
+        "--actors",
+        str(actors),
+        "--num-partitions",
+        str(actors),
+        "--batch-size",
+        str(batch_size),
+        "--num-cpus-per-worker",
+        "1",
+        "--num-gpus-per-worker",
+        "1",
+        "--cluster-cpus",
+        "64",
+        "--cluster-gpus",
+        "4",
+        "--cpu-set",
+        cpu_set,
+        "--compression",
+        compression,
+        "--compression-level",
+        str(compression_level),
+        "--warmup-runs",
+        str(warmup_runs),
+        "--measured-runs",
+        "1",
     ]
 
 
@@ -294,9 +310,12 @@ def _version(result: Mapping[str, object]) -> str:
     raise ValueError(f"trial id does not identify a version: {trial_id}")
 
 
-def assert_same_workload(left: Mapping[str, object], right: Mapping[str, object]) -> None:
+def assert_same_workload(
+    left: Mapping[str, object], right: Mapping[str, object]
+) -> None:
     for key in (
         "application_source_sha256",
+        "application_contract_sha256",
         "application_argv_sha256",
         "semantic_configuration_sha256",
         "input_inventory_sha256",
@@ -334,7 +353,11 @@ def assert_constant_run_fingerprints(
         raise AssertionError("empty result collection")
     reference = values[0]
     for result in values[1:]:
-        for key in ("application_source_sha256", "input_inventory_sha256"):
+        for key in (
+            "application_source_sha256",
+            "application_contract_sha256",
+            "input_inventory_sha256",
+        ):
             if result.get(key) != reference.get(key):
                 raise AssertionError(f"run collection differs in {key}")
         for key in (
@@ -357,12 +380,16 @@ def assert_runtime_identity(
     provenance = result["provenance"]
     commit = str(provenance.get("ray_commit") or "")
     if not commit.lower().startswith(expected_commit.lower()):
-        raise AssertionError(f"runtime commit {commit!r} != expected {expected_commit!r}")
+        raise AssertionError(
+            f"runtime commit {commit!r} != expected {expected_commit!r}"
+        )
     if provenance.get("ray_wheel_sha256") != expected_wheel_sha256:
         raise AssertionError("result records the wrong Ray wheel hash")
     installation = provenance.get("ray_installation") or {}
     if installation.get("archive_sha256") != expected_wheel_sha256:
-        raise AssertionError("PEP 610 installed wheel hash does not match supplied wheel")
+        raise AssertionError(
+            "PEP 610 installed wheel hash does not match supplied wheel"
+        )
     environment = provenance.get("environment") or {}
     if environment.get("environment_lock_sha256") != environment_lock_sha256:
         raise AssertionError("result records the wrong realized environment lock")
@@ -370,7 +397,9 @@ def assert_runtime_identity(
         raise AssertionError("result records the wrong hashed runtime dependency lock")
     conda_validation = environment.get("conda_lock_validation") or {}
     if conda_validation.get("matched") is not True:
-        raise AssertionError("installed Conda records were not validated against the lock")
+        raise AssertionError(
+            "installed Conda records were not validated against the lock"
+        )
     pip_runtime = environment.get("pip_runtime") or {}
     records = pip_runtime.get("distributions") or ()
     names = {record.get("name") for record in records if isinstance(record, Mapping)}
@@ -400,7 +429,9 @@ def assert_same_output(results: Iterable[Mapping[str, object]]) -> dict[str, obj
     return expected
 
 
-def assert_result_plan(result: Mapping[str, object], expected_partitions: int = 4) -> None:
+def assert_result_plan(
+    result: Mapping[str, object], expected_partitions: int = 4
+) -> None:
     evidence = _measurement(result).get("physical_plan_evidence")
     if not isinstance(evidence, Mapping):
         raise AssertionError("result has no structured physical-plan evidence")
@@ -574,9 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     app = root / "benchmark_app.py"
     artifact_root = args.artifact_root.resolve()
     split_inputs = resolve_split_inputs(args.input_root)
-    environment_lock_sha256 = validate_realized_environment_lock(
-        args.environment_lock
-    )
+    environment_lock_sha256 = validate_realized_environment_lock(args.environment_lock)
     if environment_lock_sha256 != CANONICAL_ENVIRONMENT_LOCK_SHA256:
         raise ValueError(
             "environment lock does not match the GPU-smoke-tested canonical lock: "
