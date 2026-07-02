@@ -186,6 +186,59 @@ full-corpus warmup is desired. The summary always reports the scaled pipeline
 and fresh-runtime end-to-end distributions; it includes `warm_pipeline` only
 for that opt-in cohort.
 
+### Four-node g6.4xlarge S3 pair
+
+`cloud_benchmark_app.py` is the single application executed by both Ray
+installations. It connects with `ray.init(address="auto")` and runs the full
+train split from
+`s3://bobbwang-tfm-gpu-e2e/tfm_try_2/input/temporal_split_v3/train.parquet`
+through the same natural pipeline and S3 Parquet writer. The first full
+pipeline is the cold measurement. Three subsequent full pipelines in that same
+driver process and Ray runtime form the warm cohort; the report uses their
+median and retains min/max. There is no untimed data warmup.
+The primary `pipeline_elapsed_s` boundary includes lazy pipeline construction
+through durable S3 output completion. A separate `cold_process_end_to_end_s`
+also includes driver startup, S3 identity preflight, `ray.init(address="auto")`,
+driver wheel validation, and scheduler shape preflight, but intentionally
+excludes AWS provisioning. Per-node GPU/dependency/wheel probes run after all
+four timed pipelines so they cannot prewarm Ray GPU workers.
+
+Every pipeline writes a distinct `cold` or `warm-NN` prefix. S3 inventories,
+footer manifests, and canonical logical digests are collected only after all
+four stopwatch intervals. Before either arm, the same short-lived, one-per-node
+probe actor verifies IAM-backed cuDF/KvikIO access to row group zero and is then
+killed; it cannot donate a warm Ray worker to either application. The input
+ETag/size identities are checked again after execution.
+
+`run_cloud_pair.py` is dry-run by default. It derives two fresh clusters from
+`cluster/ray-data-g6-4xl4.yaml`, which preserves the audited `tfm_try_2` AWS
+AMI, subnet, security group, IAM profile, NVMe spill setup, and four-node
+g6.4xlarge shape, including its Python 3.10 base image. Each cluster has 64 Ray
+CPUs and four L4 GPUs. Both arms use `ActorPoolStrategy(size=4,
+max_tasks_in_flight_per_actor=1)`.
+
+Create and inspect the launch plan without contacting AWS:
+
+```bash
+.envs/optimized/bin/python run_cloud_pair.py \
+  --base-wheel wheels/cloud-cp310/base/ray-3.0.0.dev0-cp310-cp310-manylinux2014_x86_64.whl \
+  --optimized-wheel wheels/cloud-cp310/optimized/ray-3.0.0.dev0-17a64e72796ce-cp310-cp310-manylinux2014_x86_64.whl \
+  --optimized-commit 7a64e72796ce221c7776da2d997a94b235b97ca8 \
+  --run-id REVIEWED_UNIQUE_RUN_ID \
+  --artifact-root artifacts/cloud/REVIEWED_UNIQUE_RUN_ID
+```
+
+After reviewing `plan.json`, add `--execute` and point `--ray-cli` at the AWS
+launcher environment. The launcher uses one fresh cluster per wheel, deletes
+the exact guarded cohort output prefix before each arm, and gives both arms the
+same application argv and output prefix. Expected Ray commit/wheel hashes are
+environmental provenance gates, not application arguments. It always attempts
+cluster teardown and produces a summary only if source, argv, semantic config,
+dependencies, cluster hardware shape, input identity, physical plans, and all
+eight logical outputs pass comparison.
+
+No AWS resources are launched by repository tests or by the default dry run.
+
 ## Measured steady-state result
 
 Steady state here means that multiple `User` ranges flow through a fixed pool
