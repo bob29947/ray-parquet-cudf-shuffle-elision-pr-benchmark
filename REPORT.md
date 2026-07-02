@@ -20,6 +20,55 @@ the third and fourth copies at an average cost of 3.005 seconds. Stock Ray did
 not complete the 4x workload in three attempts, so no 4x paired speedup is
 reported.
 
+## Four-node g6 cloud result
+
+An exact-same-code S3-to-S3 pair was also run on two sequential fresh clusters,
+each with four `g6.4xlarge` nodes, 64 Ray CPUs, and four NVIDIA L4 GPUs. The
+full train object contains 191,957,576 rows in 184 row groups. Each arm ran one
+cold pipeline followed by three complete warm pipelines in the same Ray
+runtime; every repetition included lazy construction, S3 read, tokenize,
+group/map-groups, and durable S3 Parquet write.
+
+| Measurement | Base Ray | Modified Ray | Speedup |
+|---|---:|---:|---:|
+| Cold pipeline | 57.988 s | 15.672 s | 3.700x |
+| Cold application E2E | 59.054 s | 16.741 s | 3.527x |
+| Warm pipeline median | 53.682 s | 8.543 s | 6.284x |
+| Warm pipeline min/max | 53.563 / 56.087 s | 8.347 / 8.868 s | — |
+
+The paired gates prove identical application source, callable contract, argv,
+semantic configuration, non-Ray dependencies, cluster shape, input object,
+and logical output. All eight outputs contain 614,874 `uint16[4096]` rows with
+digest `b91b1825bacb10718a0a8aec60bc2087be3355451ea3a8df05480ea88e25a44b`.
+Base Ray selected CPU hash-shuffle map/reduce. Modified Ray selected
+`ParquetRangeMapGroups -> Write` with native S3/KvikIO reads, 1.0165x scan
+amplification, and no shuffle or fallback.
+
+The cloud pair uses base commit `85bdbaa879fc6a78c5d80256bb677fe2fb297430`
+and modified commit `7a64e72796ce221c7776da2d997a94b235b97ca8`.
+The application, argv, and semantic-configuration SHA-256 values are
+`409119ff41c278e16579c834fb203703235c8ae16f81a81af2eb1425cf2d2070`,
+`c66097b44fc463a7a9dfe0965488cc4d46af194132f276444cc1f8a5c76c9dc5`,
+and `9e30d89e6c3fb43218df3598bb9e19f938c67e5e1e28afc2351765b603f4c3b2`.
+The complete machine-readable result is under
+`artifacts/cloud/20260702T230106Z-7a64-hash/summary.json`.
+
+“Cold” means the first full application pipeline on a fresh cluster/runtime
+after an identical short-lived per-node KvikIO smoke actor; AWS provisioning
+and post-run digest validation are excluded. Warm repetitions still construct
+a new dataset and fused actor pool, and still read and write S3. The modified
+physical files are smaller (1.591 GB in 37 files versus 1.935 GB in 40 files)
+because the same config activates modified Ray's packed-tensor writer; logical
+schema, values, count, and digest are identical. This is therefore a whole-Ray
+backend result, not an isolated groupby microbenchmark.
+
+The four-host stock result is faster than the earlier single-host local stock
+result, but those environments are not a controlled A/B. Four cloud hosts have
+independent CPU, memory, PCIe, object-store, and network domains. Only the
+within-cloud base/modified ratios are directly comparable. The cloud cohort
+does not meet the earlier 10x hash target, and it does not include a GPU-shuffle
+control.
+
 ## What “steady state” means
 
 The benchmark does not call a second complete pipeline “steady state.” Instead,
