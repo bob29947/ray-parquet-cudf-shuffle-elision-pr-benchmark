@@ -25,7 +25,6 @@ from benchmark.harness import (
     VERSIONS,
     _measurement,
     _run_trial,
-    _version,
     alternating_schedule,
     application_argv,
     assert_cohort_identity,
@@ -106,6 +105,35 @@ def _distribution(values: Sequence[float]) -> dict[str, float]:
     }
 
 
+def _result_label(result: Mapping[str, object]) -> str:
+    """Return the application-recorded label, with legacy fixture fallback."""
+
+    label = result.get("run_label")
+    if not isinstance(label, str) or not label:
+        label = result.get("trial_id")
+    if not isinstance(label, str) or not label:
+        raise AssertionError("result has no valid run_label")
+    return label
+
+
+def _result_version(result: Mapping[str, object]) -> str:
+    label = _result_label(result)
+    for version in VERSIONS:
+        if label.endswith(f"-{version}"):
+            return version
+    raise AssertionError(f"run label does not identify a Ray version: {label}")
+
+
+def _result_for_shared_plan_gate(
+    result: Mapping[str, object],
+) -> Mapping[str, object]:
+    """Adapt persisted app JSON to the shared harness's legacy identifier key."""
+
+    adapted = dict(result)
+    adapted["trial_id"] = _result_label(result)
+    return adapted
+
+
 def _metric_comparison(
     results: Sequence[Mapping[str, object]],
     *,
@@ -116,11 +144,11 @@ def _metric_comparison(
     for result in results:
         value = _measurement(result).get(metric)
         if value is None:
-            raise AssertionError(f"result has no {metric}: {result.get('trial_id')}")
+            raise AssertionError(f"result has no {metric}: {_result_label(result)}")
         elapsed = float(value)
         if elapsed <= 0:
             raise AssertionError(f"{metric} must be positive")
-        times[_version(result)].append(elapsed)
+        times[_result_version(result)].append(elapsed)
 
     seconds = {version: _distribution(values) for version, values in times.items()}
     throughputs = {
@@ -141,7 +169,7 @@ def _metric_comparison(
 
 
 def _assert_scaled_worker_plan(result: Mapping[str, object]) -> None:
-    if _version(result) != "optimized":
+    if _result_version(result) != "optimized":
         return
     configuration = result["semantic_configuration"]
     actors = int(configuration["actors"])
@@ -185,13 +213,11 @@ def summarize_steady_results(
 
     cohorts: dict[str, list[Mapping[str, object]]] = {}
     for phase in PHASE_WARMUP_RUNS:
-        cohort = [
-            result for result in values if f"-{phase}-" in str(result["trial_id"])
-        ]
+        cohort = [result for result in values if f"-{phase}-" in _result_label(result)]
         if phase == "warm" and not cohort:
             continue
         for version in VERSIONS:
-            count = sum(_version(result) == version for result in cohort)
+            count = sum(_result_version(result) == version for result in cohort)
             if count != repetitions:
                 raise AssertionError(
                     f"expected {repetitions} {phase}/{version} trials, got {count}"
@@ -200,7 +226,7 @@ def summarize_steady_results(
         for result in cohort:
             if result["semantic_configuration"].get("shuffle") != "hash":
                 raise AssertionError("steady benchmark only accepts hash trials")
-            assert_result_plan(result)
+            assert_result_plan(_result_for_shared_plan_gate(result))
             _assert_scaled_worker_plan(result)
         cohorts[phase] = cohort
     if sum(len(cohort) for cohort in cohorts.values()) != len(values):

@@ -26,7 +26,7 @@ def _plan(version, partitions):
 
 def _result(version, phase, ordinal, pipeline, end_to_end, partitions=8):
     return {
-        "trial_id": f"steady-hash-{phase}-{ordinal:02d}-{version}",
+        "run_label": f"steady-hash-{phase}-{ordinal:02d}-{version}",
         "semantic_configuration": {
             "shuffle": "hash",
             "actors": 4,
@@ -126,7 +126,7 @@ class SteadyBenchmarkTest(unittest.TestCase):
     def test_summary_rejects_plan_partition_mismatch(self):
         results = _results()
         optimized = next(
-            result for result in results if result["trial_id"].endswith("optimized")
+            result for result in results if result["run_label"].endswith("optimized")
         )
         optimized["measurements"][0]["physical_plan_evidence"] = _plan("optimized", 4)
         with self.assertRaisesRegex(AssertionError, "8"):
@@ -141,7 +141,7 @@ class SteadyBenchmarkTest(unittest.TestCase):
     def test_summary_requires_scaled_actor_reuse(self):
         results = _results()
         optimized = next(
-            result for result in results if result["trial_id"].endswith("optimized")
+            result for result in results if result["run_label"].endswith("optimized")
         )
         plan = optimized["measurements"][0]["physical_plan_evidence"][
             "parquet_range_map_groups_plan"
@@ -149,6 +149,20 @@ class SteadyBenchmarkTest(unittest.TestCase):
         plan["actor_reuse_enabled"] = False
         with self.assertRaisesRegex(AssertionError, "actor reuse"):
             summarize_steady_results(results, repetitions=3)
+
+    def test_summary_accepts_legacy_trial_id_fixture(self):
+        results = _results()
+        for result in results:
+            result["trial_id"] = result.pop("run_label")
+        summary = summarize_steady_results(results, repetitions=3)
+        self.assertEqual(summary["comparisons"]["scaled_pipeline"]["speedup"], 10.0)
+
+    def test_summary_prefers_real_run_label_over_legacy_trial_id(self):
+        results = _results()
+        for result in results:
+            result["trial_id"] = "legacy-label-with-no-version"
+        summary = summarize_steady_results(results, repetitions=3)
+        self.assertEqual(summary["comparisons"]["scaled_pipeline"]["speedup"], 10.0)
 
 
 if __name__ == "__main__":
