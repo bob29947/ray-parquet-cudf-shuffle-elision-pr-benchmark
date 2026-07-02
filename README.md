@@ -158,6 +158,34 @@ runtime state; it does not claim a dropped operating-system page cache.
 Val and test each run base and optimized Ray under both shuffle configurations.
 Expected sequence counts are 614,874 train, 81,993 val, and 82,794 test.
 
+### Scaled steady-state cohort
+
+`run_steady_benchmark.py` runs the focused hash comparison on one scaled input
+directory. Its default cohort starts from a fresh Ray runtime; multiple range
+waves inside that one pipeline amortize GPU worker initialization, so it does
+not first execute another complete scaled pipeline as a warmup.
+
+```bash
+python3 run_steady_benchmark.py \
+  --base-python /path/to/base/bin/python \
+  --optimized-python /path/to/optimized/bin/python \
+  --base-wheel /path/to/base-ray.whl \
+  --optimized-wheel /path/to/optimized-ray.whl \
+  --optimized-commit FULL_OPTIMIZED_RAY_COMMIT \
+  --environment-lock environment/rapids-25.12-linux-64.explicit.txt \
+  --runtime-lock environment/ray-runtime-linux-py311.lock \
+  --input generated-data/train-2x \
+  --artifact-root artifacts/steady-2x \
+  --actors 4 \
+  --num-partitions 8 \
+  --repetitions 3
+```
+
+Add `--include-warm` only when a separate cohort measured after one complete
+full-corpus warmup is desired. The summary always reports the scaled pipeline
+and fresh-runtime end-to-end distributions; it includes `warm_pipeline` only
+for that opt-in cohort.
+
 ## Measured full-train result
 
 The completed headline cohort used the full v3 train file: 191,957,576 input
