@@ -31,7 +31,7 @@ DEFAULT_OUTPUT_ROOT = (
     "s3://bobbwang-tfm-gpu-e2e/ray-parquet-metadata-optimizer-benchmark/cloud"
 )
 REMOTE_ROOT = "/home/ray/benchmark"
-REMOTE_RESULTS = "/home/ray/benchmark-results"
+REMOTE_RESULTS = f"{REMOTE_ROOT}/results"
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CLUSTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 CP310_WHEEL_RE = re.compile(r"-cp310-cp310-(?:linux|manylinux)[^/]*\.whl$")
