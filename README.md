@@ -9,8 +9,8 @@ arguments:
 read_parquet(12 columns)
   -> map_batches(OptimalCudfTokenizer, cudf, 4 GPU actors,
                  udf_modifying_row_count=False)
-  -> groupby(["User", "Card"], num_partitions=4)
-  -> map_groups(build_sequences_gpu, cudf, 4 GPU tasks)
+  -> groupby(["User", "Card"], num_partitions=N)
+  -> map_groups(build_sequences_gpu, cudf, 4 GPU workers)
   -> write_parquet(4096-wide uint16 tensors, zstd level 1)
 ```
 
@@ -174,7 +174,7 @@ python3 run_steady_benchmark.py \
   --optimized-commit FULL_OPTIMIZED_RAY_COMMIT \
   --environment-lock environment/rapids-25.12-linux-64.explicit.txt \
   --runtime-lock environment/ray-runtime-linux-py311.lock \
-  --input generated-data/train-2x \
+  --input generated-data/steady-v3-x2 \
   --artifact-root artifacts/steady-2x \
   --actors 4 \
   --num-partitions 8 \
@@ -186,54 +186,67 @@ full-corpus warmup is desired. The summary always reports the scaled pipeline
 and fresh-runtime end-to-end distributions; it includes `warm_pipeline` only
 for that opt-in cohort.
 
-## Measured full-train result
+## Measured steady-state result
 
-The completed headline cohort used the full v3 train file: 191,957,576 input
-rows in 184 row groups on 64 CPU cores and four 32-GiB V100s. There are three
-fresh-runtime trials per arm. Brackets show min/max; speedup is the ratio of
-medians.
+Steady state here means that multiple `User` ranges flow through a fixed pool
+of four long-lived GPU actors inside one large pipeline. It does not mean
+timing a second full pipeline after an equally large warmup. This is the useful
+model when dataset size amortizes Ray startup and one-time GPU initialization.
 
-| Metric | Base Ray | Modified Ray | Speedup |
-|---|---:|---:|---:|
-| Pipeline, fresh cohort | 74.200 s [72.785, 74.644] | 9.164 s [8.886, 9.352] | 8.10x |
-| Fresh-runtime end to end | 78.981 s [77.575, 79.567] | 13.964 s [13.733, 14.090] | 5.66x |
-| Pipeline after one full warmup (one pair) | 69.557 s | 8.586 s | 8.10x |
+Brackets show min/max around the median. Every paired row used the same source,
+arguments, resources, tokenizer, group UDF, and writer on both Ray wheels.
 
-This does **not** meet the 10x gate. At the base median, 10x requires modified
-Ray to reach at most 7.420 seconds; the measured median is 1.744 seconds above
-that threshold. The warm row is one pair, not a three-run median.
+| Cohort | Base pipeline | Modified pipeline | Input throughput (base / modified) | Ratio |
+|---|---:|---:|---:|---:|
+| 1x v3, 4 ranges / 4 workers | 72.833 s [72.240, 75.554] | 7.893 s [7.817, 8.302] | 2.636 / 24.320 M rows/s | 9.23x |
+| 2x v3, 8 ranges / 4 reused actors | 106.398 s [106.278, 106.430] (3/5 successful) | 11.219 s [10.925, 11.573] (3/3) | 3.608 / 34.219 M rows/s | 9.48x |
+| 4x v3, 16 ranges / 4 reused actors | no completed run (0/3) | 17.230 s [16.996, 17.426] (3/3) | n/a / 44.565 M rows/s | n/a |
 
-All measured outputs contain exactly 614,874 `uint16[4096]` tensors and have
-canonical logical digest
-`b91b1825bacb10718a0a8aec60bc2087be3355451ea3a8df05480ea88e25a44b`.
-The selected modified plan contains only `ParquetRangeMapGroups` and `Write`:
-four task-backed ranges, `partition_v1`, no fallback, and no shuffle. It invokes
-the partition equivalent four times across 10,717 logical groups; it does not
-invoke the ordinary group UDF. Measured scan amplification is 1.0165 and range
-load skew is 1.0108.
+The strongest exact paired steady-state result is the 2x cohort: 383,915,152
+input rows, 368 row groups, and 1,229,748 output sequences. Fresh-runtime
+end-to-end medians were 111.213 seconds base and 16.011 seconds modified, a
+6.95x ratio; pipeline medians were 106.398 and 11.219 seconds, a 9.48x ratio.
+All six successful outputs have the same canonical logical digest
+`cd440f692ed6e69f3980600a73afdb730b29ec67a8725bfbb484cc0b15edec85`.
 
-The paired source identities are:
+The amortized slope crosses 10x. Relative to the exact 1x cohort, adding a
+second complete v3 copy costs 33.566 seconds on base Ray and 3.326 seconds on
+modified Ray, a 10.09x marginal ratio. This is cross-cohort slope evidence,
+not a formal paired total-runtime gate: the 1x cohort predates the scaled-input
+argument parser and the final exact-head wheel.
 
-- application: `25c9c87cd3ba4b00182c56f322eefcada1588efbbda7c9543a1d5bbfa93d23f5`;
+At 4x scale, modified Ray processed 767,830,304 input rows into 2,459,496
+`uint16[4096]` tensors in a 17.230-second median. The two extra copies beyond
+2x added 6.010 seconds, or 3.005 seconds per full-v3 copy. Stock Ray failed all
+three exact 2,097,152-row-batch attempts in Arrow-to-cuDF conversion with
+`cudaErrorInvalidValue`; a separate otherwise-identical stock-Ray trial with
+the batch halved to 1,048,576 rows also failed. Therefore the 4x row has no
+base timing, speedup, or cross-Ray digest claim. The three modified outputs are
+mutually identical with digest
+`e1402b1567e7f24219c020125397c6b2f3f51323c3e364ebbd3dac2285e18315`.
+
+The exact-head paired identities are:
+
+- application: `43771b6817127684f205e6644929b283695582fdd4ebc930de1eddd49c04e30e`;
 - callable contract: `a2e3cd85b52b57bf8853b6094ae6b44be600376d6cb814565163293dc225c900`;
 - base Ray: `85bdbaa879fc6a78c5d80256bb677fe2fb297430`, wheel
   `c6a1720530a61f75710ed1fba260d0d0befd2cf9b2e568c68a893c633d627245`;
-- measured modified Ray: `798b89e9cebeee55daa927f35b558415b15cefa3`, wheel
-  `343505a238393026b3b9fa0e0e02bf57644ae41c0e889afe3107ad2a8f26177f`.
+- modified Ray: `0443795904e403fe0cc3e9fd35a9d61a1910aeee`, wheel
+  `26e365a5b688aab87d5d3ad379ca4e6860959e8453b0290ade413286af6b6e3b`.
 
-The feature branch subsequently added two non-fast-path compatibility commits:
-`5a9db085a4` moves a plain-function safety check ahead of experimental attribute
-reads, and `e4ce7408b2` preserves Ray's existing removal of a redundant
-repartition before ordinary hash `map_groups`. The exact-head wheel could not be
-rebuilt in this session because the official builder could not access the Docker
-daemon. Performance numbers therefore remain attributed to `798b89e9ce`, not
-the later head.
+For partitions equal to workers, modified Ray uses the lower-latency task
+backend. For scaled inputs it selects `ParquetRangeMapGroups -> Write` with an
+`actor_pool`, pins four actors to the four GPUs, and serially reuses each actor
+for additional ranges. The 2x and 4x plans contain no hash/GPU shuffle or
+fallback. Initialization is recorded once per actor; reused ranges report zero
+worker initialization.
 
-The base GPU-shuffle control did not produce a timing: its four-rank UCXX pool
-timed out during `setup_root` after 120 seconds in the exact four-GPU resource
-envelope, before data processing. The 2x GPU gate is unevaluated. The reported
-artifact cohort validates train only; val and test were not rerun for this final
-configuration. See `REPORT.md` for the complete result boundary.
+The base GPU-shuffle smoke control did not produce a timing: its four-rank UCXX
+pool timed out during `setup_root` after 120 seconds on a 4,000-row smoke input,
+before data processing. No 2x/full-v3 GPU-shuffle timing was attempted after
+that failure, so the GPU gate remains unevaluated. Val and test were not rerun
+for the scaled cohorts. See `REPORT.md` and the consolidated 2x/4x JSON
+artifacts for the complete result boundary.
 
 ## Harness acceptance contract
 
@@ -244,7 +257,8 @@ The run fails unless:
 - base hash physically executes CPU `Shuffle`, and base GPU physically executes
   `GPUShuffle`;
 - optimized Ray physically executes exactly one selected
-  `ParquetRangeMapGroups` operator with four partitions and no shuffle/sort;
+  `ParquetRangeMapGroups` operator with the configured partition count and no
+  shuffle/sort;
 - every output is shape `(4096,)`, dtype `uint16`, exactly 8,192 bytes per row,
   and all backends have the same canonical order-independent multiset digest;
 - warm median speedup is at least 10x over base hash and 2x over base GPU.

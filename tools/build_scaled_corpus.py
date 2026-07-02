@@ -17,8 +17,8 @@ import pyarrow.parquet as pq
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from benchmark.contract import PROJECTION
-from benchmark.provenance import parquet_input_manifest
+from benchmark.contract import PROJECTION  # noqa: E402
+from benchmark.provenance import parquet_input_manifest  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
