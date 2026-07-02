@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import numbers
 import os
 import re
 import shutil
@@ -120,6 +121,7 @@ def application_argv(
     input_path: Path,
     shuffle: str,
     actors: int,
+    num_partitions: int | None = None,
     batch_size: int,
     warmup_runs: int,
     cpu_set: str = "0-63",
@@ -128,6 +130,12 @@ def application_argv(
 ) -> list[str]:
     if shuffle not in SHUFFLES:
         raise ValueError(f"unknown shuffle: {shuffle}")
+    if num_partitions is None:
+        num_partitions = actors
+    if num_partitions < actors:
+        raise ValueError("num_partitions must be at least actors")
+    if num_partitions % actors != 0:
+        raise ValueError("num_partitions must be divisible by actors")
     return [
         str(app),
         "--input",
@@ -137,7 +145,7 @@ def application_argv(
         "--actors",
         str(actors),
         "--num-partitions",
-        str(actors),
+        str(num_partitions),
         "--batch-size",
         str(batch_size),
         "--num-cpus-per-worker",
@@ -430,12 +438,29 @@ def assert_same_output(results: Iterable[Mapping[str, object]]) -> dict[str, obj
 
 
 def assert_result_plan(
-    result: Mapping[str, object], expected_partitions: int = 4
+    result: Mapping[str, object], expected_partitions: int | None = None
 ) -> None:
     evidence = _measurement(result).get("physical_plan_evidence")
     if not isinstance(evidence, Mapping):
         raise AssertionError("result has no structured physical-plan evidence")
-    shuffle = str(result["semantic_configuration"]["shuffle"])
+    configuration = result["semantic_configuration"]
+    shuffle = str(configuration["shuffle"])
+    if expected_partitions is None:
+        try:
+            configured_partitions = configuration["num_partitions"]
+        except (KeyError, TypeError) as error:
+            raise AssertionError(
+                "result semantic configuration has no valid num_partitions"
+            ) from error
+        if (
+            isinstance(configured_partitions, bool)
+            or not isinstance(configured_partitions, numbers.Integral)
+            or configured_partitions <= 0
+        ):
+            raise AssertionError(
+                "result semantic configuration has no valid num_partitions"
+            )
+        expected_partitions = int(configured_partitions)
     if _version(result) == "base":
         assert_control_plan(evidence, shuffle)
     else:
@@ -564,6 +589,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--artifact-root", type=Path, default=Path("artifacts"))
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--actors", type=int, default=4)
+    parser.add_argument("--num-partitions", type=int)
     parser.add_argument("--batch-size", type=int, default=2_097_152)
     parser.add_argument("--cpu-set", default="0-63")
     parser.add_argument("--gpu-devices", default="0,1,2,3")
@@ -572,6 +598,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--repetitions must be at least 3")
     if args.actors != 4:
         parser.error("the canonical benchmark requires exactly four actors")
+    if args.num_partitions is None:
+        args.num_partitions = args.actors
+    if args.num_partitions < args.actors:
+        parser.error("--num-partitions must be at least --actors")
+    if args.num_partitions % args.actors != 0:
+        parser.error("--num-partitions must be divisible by --actors")
     if not re.fullmatch(r"[0-9a-fA-F]{40}", args.optimized_commit):
         parser.error("--optimized-commit must be a full 40-character Git SHA")
     if len([item for item in args.gpu_devices.split(",") if item.strip()]) != 4:
@@ -670,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
                 input_path=split_inputs["train"],
                 shuffle=shuffle,
                 actors=args.actors,
+                num_partitions=args.num_partitions,
                 batch_size=args.batch_size,
                 warmup_runs=warmups,
                 cpu_set=args.cpu_set,
@@ -691,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
                 input_path=split_inputs[split],
                 shuffle=shuffle,
                 actors=args.actors,
+                num_partitions=args.num_partitions,
                 batch_size=args.batch_size,
                 warmup_runs=0,
                 cpu_set=args.cpu_set,

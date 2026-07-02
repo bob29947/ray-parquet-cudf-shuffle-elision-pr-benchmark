@@ -97,8 +97,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(str(error))
     if len(cpu_ids) != args.cluster_cpus:
         parser.error("--cpu-set cardinality must equal --cluster-cpus")
-    if args.actors != 4 or args.num_partitions != 4:
-        parser.error("the canonical benchmark requires four actors and partitions")
+    if args.actors != 4:
+        parser.error("the canonical benchmark requires exactly four actors")
+    if args.num_partitions < args.actors:
+        parser.error("--num-partitions must be at least --actors")
+    if args.num_partitions % args.actors != 0:
+        parser.error("--num-partitions must be divisible by --actors")
     if args.cluster_cpus != 64 or args.cluster_gpus != 4:
         parser.error("the canonical benchmark requires exactly 64 CPUs and 4 GPUs")
     return args

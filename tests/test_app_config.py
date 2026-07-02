@@ -8,6 +8,7 @@ from unittest.mock import patch
 from benchmark_app import (
     MIN_RAY_TEMP_FREE_BYTES,
     _validate_resources,
+    parse_args,
     parse_cpu_set,
     prepare_ray_storage,
 )
@@ -57,6 +58,17 @@ class AppConfigTest(unittest.TestCase):
         self.assertEqual(parse_cpu_set("0-2,4,6-7"), (0, 1, 2, 4, 6, 7))
         with self.assertRaisesRegex(ValueError, "invalid CPU range"):
             parse_cpu_set("4-2")
+
+    def test_partition_parser_allows_worker_multiples(self):
+        required = ["--input", "input", "--shuffle", "hash"]
+        self.assertEqual(parse_args(required).num_partitions, 4)
+        self.assertEqual(
+            parse_args([*required, "--num-partitions", "8"]).num_partitions,
+            8,
+        )
+        for invalid in (2, 6):
+            with self.assertRaises(SystemExit):
+                parse_args([*required, "--num-partitions", str(invalid)])
 
     def test_resource_gate_requires_64_cpu_affinity_and_four_v100s(self):
         args = argparse.Namespace(cpu_set="0-63", cluster_cpus=64, cluster_gpus=4)

@@ -13,7 +13,9 @@ from benchmark.harness import (
     application_argv,
     assert_cohort_identity,
     assert_constant_run_fingerprints,
+    assert_result_plan,
     assert_runtime_identity,
+    parse_args as parse_harness_args,
     render_report,
     resolve_split_inputs,
     summarize,
@@ -22,14 +24,16 @@ from benchmark.harness import (
 )
 
 
-def _plan(version, shuffle):
+def _plan(version, shuffle, num_partitions=4):
     if version == "optimized":
         return {
             "source": "stats_summary",
-            "operator_names": ["ParquetRangeMapGroups(User, partitions=4)"],
+            "operator_names": [
+                f"ParquetRangeMapGroups(User, partitions={num_partitions})"
+            ],
             "parquet_range_map_groups_plan": {
                 "selected": True,
-                "num_partitions": 4,
+                "num_partitions": num_partitions,
             },
         }
     name = (
@@ -44,11 +48,22 @@ def _plan(version, shuffle):
     }
 
 
-def _result(version, shuffle, phase, ordinal, elapsed, digest="same"):
+def _result(
+    version,
+    shuffle,
+    phase,
+    ordinal,
+    elapsed,
+    digest="same",
+    num_partitions=4,
+):
     wheel = f"{version}-wheel"
     return {
         "trial_id": f"{shuffle}-{phase}-{ordinal:02d}-{version}",
-        "semantic_configuration": {"shuffle": shuffle},
+        "semantic_configuration": {
+            "shuffle": shuffle,
+            "num_partitions": num_partitions,
+        },
         "application_source_sha256": "application-source",
         "application_contract_sha256": "application-contract",
         "application_argv_sha256": f"argv-{shuffle}-{phase}",
@@ -79,7 +94,9 @@ def _result(version, shuffle, phase, ordinal, elapsed, digest="same"):
             {
                 "pipeline_elapsed_s": elapsed,
                 "fresh_runtime_end_to_end_s": elapsed,
-                "physical_plan_evidence": _plan(version, shuffle),
+                "physical_plan_evidence": _plan(
+                    version, shuffle, num_partitions=num_partitions
+                ),
                 "logical_digest": {
                     "algorithm": "test",
                     "rows": 2,
@@ -189,6 +206,71 @@ class HarnessTest(unittest.TestCase):
         self.assertNotIn("optimized", argv)
         self.assertIn("64", argv)
         self.assertIn("0-63", argv)
+        self.assertEqual(argv[argv.index("--num-partitions") + 1], "4")
+
+    def test_application_arguments_allow_more_partitions_than_workers(self):
+        argv = application_argv(
+            Path("benchmark_app.py"),
+            input_path=Path("input"),
+            shuffle="hash",
+            actors=4,
+            num_partitions=8,
+            batch_size=32,
+            warmup_runs=1,
+        )
+        self.assertEqual(argv[argv.index("--num-partitions") + 1], "8")
+        for invalid in (2, 6):
+            with self.assertRaisesRegex(ValueError, "num_partitions"):
+                application_argv(
+                    Path("benchmark_app.py"),
+                    input_path=Path("input"),
+                    shuffle="hash",
+                    actors=4,
+                    num_partitions=invalid,
+                    batch_size=32,
+                    warmup_runs=1,
+                )
+
+    def test_result_plan_uses_recorded_partition_count(self):
+        result = _result(
+            "optimized", "hash", "fresh", 0, 1.0, num_partitions=8
+        )
+        assert_result_plan(result)
+        result["measurements"][0]["physical_plan_evidence"] = _plan(
+            "optimized", "hash", num_partitions=4
+        )
+        with self.assertRaisesRegex(AssertionError, "8"):
+            assert_result_plan(result)
+
+    def test_harness_partition_parser_defaults_and_validates(self):
+        required = [
+            "--base-python",
+            "base-python",
+            "--optimized-python",
+            "optimized-python",
+            "--base-wheel",
+            "base.whl",
+            "--optimized-wheel",
+            "optimized.whl",
+            "--optimized-commit",
+            "a" * 40,
+            "--environment-lock",
+            "environment.lock",
+            "--runtime-lock",
+            "runtime.lock",
+            "--input-root",
+            "input",
+        ]
+        self.assertEqual(parse_harness_args(required).num_partitions, 4)
+        self.assertEqual(
+            parse_harness_args([*required, "--num-partitions", "8"]).num_partitions,
+            8,
+        )
+        for invalid in (2, 6):
+            with self.assertRaises(SystemExit):
+                parse_harness_args(
+                    [*required, "--num-partitions", str(invalid)]
+                )
 
     def test_summary_enforces_plans_correctness_and_speed_gates(self):
         summary = summarize(_all_results(), repetitions=3)
