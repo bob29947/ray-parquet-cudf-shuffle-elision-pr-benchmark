@@ -14,6 +14,8 @@ from .provenance import stable_digest
 
 VERSIONS = ("base", "optimized")
 EXPECTED_PHASES = ("cold", "warm", "warm", "warm")
+DEFAULT_EXPECTED_INPUT_ROWS = 191_957_576
+DEFAULT_EXPECTED_OUTPUT_ROWS = 614_874
 
 
 def application_argv(
@@ -26,6 +28,8 @@ def application_argv(
     batch_size: int = 2_097_152,
     compression: str = "zstd",
     compression_level: int = 1,
+    expected_input_rows: int = DEFAULT_EXPECTED_INPUT_ROWS,
+    expected_output_rows: int = DEFAULT_EXPECTED_OUTPUT_ROWS,
 ) -> list[str]:
     if shuffle not in {"hash", "gpu"}:
         raise ValueError(f"unsupported shuffle: {shuffle}")
@@ -33,6 +37,8 @@ def application_argv(
         raise ValueError("the canonical cloud benchmark requires four actors")
     if num_partitions < actors or num_partitions % actors:
         raise ValueError("num_partitions must be a multiple of actors")
+    if expected_input_rows < 1 or expected_output_rows < 1:
+        raise ValueError("expected input and output row counts must be positive")
     return [
         str(app),
         "--input-uri",
@@ -59,6 +65,10 @@ def application_argv(
         compression,
         "--compression-level",
         str(compression_level),
+        "--expected-input-rows",
+        str(expected_input_rows),
+        "--expected-output-rows",
+        str(expected_output_rows),
     ]
 
 

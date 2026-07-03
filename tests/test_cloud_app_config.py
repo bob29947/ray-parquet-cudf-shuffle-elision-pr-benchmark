@@ -11,11 +11,33 @@ class CloudAppConfigTest(unittest.TestCase):
         self.assertEqual(config["cluster"]["gpu_model"], "NVIDIA L4")
         self.assertEqual(config["measurements"], {"cold": 1, "warm": 3})
         self.assertEqual(
+            config["expected_logical_counts"],
+            {"input_rows": 191_957_576, "output_rows": 614_874},
+        )
+        self.assertEqual(
             config["actor_pool"],
             {"size": 4, "max_tasks_in_flight_per_actor": 1},
         )
         self.assertNotIn("ray_version", config)
         self.assertEqual(WARM_RUNS, 3)
+
+    def test_scaled_expected_counts_are_explicit_and_version_neutral(self):
+        args = parse_args(
+            [
+                "--input-uri",
+                "s3://bucket/steady-v3-x2",
+                "--num-partitions",
+                "8",
+                "--expected-input-rows",
+                "383915152",
+                "--expected-output-rows",
+                "1229748",
+            ]
+        )
+        self.assertEqual(
+            semantic_configuration(args)["expected_logical_counts"],
+            {"input_rows": 383_915_152, "output_rows": 1_229_748},
+        )
 
     def test_invalid_cluster_shape_and_non_s3_inputs_fail_closed(self):
         with self.assertRaises(SystemExit):
@@ -27,6 +49,15 @@ class CloudAppConfigTest(unittest.TestCase):
                     "s3://bucket/train.parquet",
                     "--cluster-nodes",
                     "3",
+                ]
+            )
+        with self.assertRaises(SystemExit):
+            parse_args(
+                [
+                    "--input-uri",
+                    "s3://bucket/train.parquet",
+                    "--expected-output-rows",
+                    "0",
                 ]
             )
 

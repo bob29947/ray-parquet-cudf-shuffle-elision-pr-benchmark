@@ -82,7 +82,35 @@ class CloudPairTest(unittest.TestCase):
         self.assertNotIn("base", argv)
         self.assertNotIn("optimized", argv)
         self.assertEqual(argv[2], "s3://bucket/train.parquet")
+        self.assertEqual(
+            argv[argv.index("--expected-input-rows") + 1], "191957576"
+        )
+        self.assertEqual(
+            argv[argv.index("--expected-output-rows") + 1], "614874"
+        )
         self.assertEqual(len(argv_sha256(argv)), 64)
+
+    def test_application_argv_records_scaled_validation_contract(self):
+        argv = application_argv(
+            "/home/ray/benchmark/cloud_benchmark_app.py",
+            input_uri="s3://bucket/steady-v3-x4",
+            num_partitions=16,
+            expected_input_rows=767_830_304,
+            expected_output_rows=2_459_496,
+        )
+        self.assertEqual(argv[argv.index("--num-partitions") + 1], "16")
+        self.assertEqual(
+            argv[argv.index("--expected-input-rows") + 1], "767830304"
+        )
+        self.assertEqual(
+            argv[argv.index("--expected-output-rows") + 1], "2459496"
+        )
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            application_argv(
+                "/home/ray/benchmark/cloud_benchmark_app.py",
+                input_uri="s3://bucket/data",
+                expected_input_rows=0,
+            )
 
     def test_pair_reports_cold_and_three_run_warm_distribution(self):
         summary = compare_pair(

@@ -18,7 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from benchmark.cloud_pair import application_argv, argv_sha256, compare_pair
+from benchmark.cloud_pair import (
+    DEFAULT_EXPECTED_INPUT_ROWS,
+    DEFAULT_EXPECTED_OUTPUT_ROWS,
+    application_argv,
+    argv_sha256,
+    compare_pair,
+)
 from benchmark.cloud_storage import join_s3_uri, list_s3_objects, parse_s3_uri
 from benchmark.provenance import sha256_file, stable_digest
 
@@ -57,6 +63,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--compression", choices=("none", "zstd"), default="zstd")
     parser.add_argument("--compression-level", type=int, default=1)
     parser.add_argument(
+        "--expected-input-rows",
+        type=int,
+        default=DEFAULT_EXPECTED_INPUT_ROWS,
+    )
+    parser.add_argument(
+        "--expected-output-rows",
+        type=int,
+        default=DEFAULT_EXPECTED_OUTPUT_ROWS,
+    )
+    parser.add_argument(
         "--cluster-template",
         type=Path,
         default=root / "cluster" / "ray-data-g6-4xl4.yaml",
@@ -92,6 +108,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("the canonical cloud benchmark requires four actors")
     if args.num_partitions < args.actors or args.num_partitions % args.actors:
         parser.error("--num-partitions must be a multiple of --actors")
+    if args.expected_input_rows < 1 or args.expected_output_rows < 1:
+        parser.error("expected input and output row counts must be positive")
     return args
 
 
@@ -373,6 +391,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_size=args.batch_size,
         compression=args.compression,
         compression_level=args.compression_level,
+        expected_input_rows=args.expected_input_rows,
+        expected_output_rows=args.expected_output_rows,
     )
     app_argv_sha256 = argv_sha256(app_argv)
 
@@ -407,6 +427,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "execute": args.execute,
         "run_id": args.run_id,
         "input_uri": args.input_uri.rstrip("/"),
+        "expected_logical_counts": {
+            "input_rows": args.expected_input_rows,
+            "output_rows": args.expected_output_rows,
+        },
         "cohort_output_uri": cohort_output_uri,
         "application_argv": app_argv,
         "application_argv_sha256": app_argv_sha256,

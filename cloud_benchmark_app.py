@@ -18,6 +18,10 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
+from benchmark.cloud_pair import (
+    DEFAULT_EXPECTED_INPUT_ROWS,
+    DEFAULT_EXPECTED_OUTPUT_ROWS,
+)
 from benchmark.cloud_storage import (
     inventory_sha256,
     join_s3_uri,
@@ -59,8 +63,6 @@ S3_KVIKIO_TASK_SIZE_CONFIG = (
 S3_ROW_GROUPS_PER_READ = 32
 S3_KVIKIO_THREADS = 32
 S3_KVIKIO_TASK_SIZE_BYTES = 16 * 1024**2
-EXPECTED_INPUT_ROWS = 191_957_576
-EXPECTED_OUTPUT_ROWS = 614_874
 WARM_RUNS = 3
 
 
@@ -85,6 +87,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cluster-gpus", type=int, default=4)
     parser.add_argument("--compression", choices=("none", "zstd"), default="zstd")
     parser.add_argument("--compression-level", type=int, default=1)
+    parser.add_argument(
+        "--expected-input-rows",
+        type=int,
+        default=DEFAULT_EXPECTED_INPUT_ROWS,
+    )
+    parser.add_argument(
+        "--expected-output-rows",
+        type=int,
+        default=DEFAULT_EXPECTED_OUTPUT_ROWS,
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -98,6 +110,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "cluster_nodes",
         "cluster_cpus",
         "cluster_gpus",
+        "expected_input_rows",
+        "expected_output_rows",
     ):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
@@ -143,6 +157,10 @@ def semantic_configuration(args: argparse.Namespace) -> dict[str, object]:
         "sequence_chunk_size": SEQUENCE_CHUNK_SIZE,
         "output_dtype": "uint16",
         "measurements": {"cold": 1, "warm": WARM_RUNS},
+        "expected_logical_counts": {
+            "input_rows": args.expected_input_rows,
+            "output_rows": args.expected_output_rows,
+        },
         "writer": {
             "format": "parquet",
             "compression": args.compression,
@@ -566,16 +584,18 @@ def main(argv: list[str] | None = None) -> int:
         input_identity_after = _object_identity(input_manifest["files"])
         if input_identity_after != input_identity_before:
             raise RuntimeError("S3 input object identity changed during the benchmark")
-        if int(input_manifest["num_rows"]) != EXPECTED_INPUT_ROWS:
+        if int(input_manifest["num_rows"]) != args.expected_input_rows:
             raise RuntimeError(
-                f"expected {EXPECTED_INPUT_ROWS} input rows, got {input_manifest['num_rows']}"
+                f"expected {args.expected_input_rows} input rows, "
+                f"got {input_manifest['num_rows']}"
             )
         for record in records:
             output_inventory = s3_output_inventory(str(record["output_uri"]))
             logical_digest = parquet_tensor_digest(str(record["output_uri"]))
-            if int(logical_digest["rows"]) != EXPECTED_OUTPUT_ROWS:
+            if int(logical_digest["rows"]) != args.expected_output_rows:
                 raise RuntimeError(
-                    f"expected {EXPECTED_OUTPUT_ROWS} sequences, got {logical_digest['rows']}"
+                    f"expected {args.expected_output_rows} sequences, "
+                    f"got {logical_digest['rows']}"
                 )
             record["output_inventory"] = output_inventory
             record["output_inventory_sha256"] = inventory_sha256(output_inventory)
