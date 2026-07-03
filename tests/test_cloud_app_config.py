@@ -18,6 +18,10 @@ class CloudAppConfigTest(unittest.TestCase):
             config["actor_pool"],
             {"size": 4, "max_tasks_in_flight_per_actor": 1},
         )
+        self.assertEqual(
+            config["zero_copy_batch"],
+            {"map_batches": True, "map_groups": True},
+        )
         self.assertNotIn("ray_version", config)
         self.assertEqual(WARM_RUNS, 3)
 
@@ -60,6 +64,20 @@ class CloudAppConfigTest(unittest.TestCase):
                     "0",
                 ]
             )
+
+    def test_tokenizer_zero_copy_mode_is_explicitly_configurable(self):
+        args = parse_args(
+            [
+                "--input-uri",
+                "s3://bucket/train.parquet",
+                "--no-zero-copy-batch",
+            ]
+        )
+        self.assertFalse(args.zero_copy_batch)
+        self.assertEqual(
+            semantic_configuration(args)["zero_copy_batch"],
+            {"map_batches": False, "map_groups": True},
+        )
 
 
 if __name__ == "__main__":

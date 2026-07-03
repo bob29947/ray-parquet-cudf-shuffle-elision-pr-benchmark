@@ -80,6 +80,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--actors", type=int, default=4)
     parser.add_argument("--num-partitions", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=2_097_152)
+    parser.add_argument(
+        "--zero-copy-batch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable zero-copy input for the tokenizer map_batches call.",
+    )
     parser.add_argument("--num-cpus-per-worker", type=float, default=1.0)
     parser.add_argument("--num-gpus-per-worker", type=float, default=1.0)
     parser.add_argument("--cluster-nodes", type=int, default=4)
@@ -141,7 +147,10 @@ def semantic_configuration(args: argparse.Namespace) -> dict[str, object]:
         },
         "num_partitions": args.num_partitions,
         "batch_size": args.batch_size,
-        "zero_copy_batch": {"map_batches": True, "map_groups": True},
+        "zero_copy_batch": {
+            "map_batches": args.zero_copy_batch,
+            "map_groups": True,
+        },
         "num_cpus_per_worker": args.num_cpus_per_worker,
         "num_gpus_per_worker": args.num_gpus_per_worker,
         "cluster": {
@@ -223,7 +232,7 @@ def build_pipeline(args: argparse.Namespace):
         ),
         num_cpus=args.num_cpus_per_worker,
         num_gpus=args.num_gpus_per_worker,
-        zero_copy_batch=True,
+        zero_copy_batch=args.zero_copy_batch,
         udf_modifying_row_count=False,
     )
     return tokenized.groupby(
@@ -539,6 +548,7 @@ def main(argv: list[str] | None = None) -> int:
         "application_bundle_sha256": source_bundle_digest(
             (Path(__file__), Path(__file__).with_name("benchmark"))
         ),
+        "application_argv": actual_argv,
         "application_argv_sha256": actual_argv_sha256,
         "semantic_configuration": config,
         "semantic_configuration_sha256": configuration_digest(config),

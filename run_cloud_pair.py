@@ -14,6 +14,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -21,12 +22,18 @@ from typing import Mapping, Sequence
 from benchmark.cloud_pair import (
     DEFAULT_EXPECTED_INPUT_ROWS,
     DEFAULT_EXPECTED_OUTPUT_ROWS,
+    PAIR_MODES,
     application_argv,
     argv_sha256,
     compare_pair,
+    pair_comparison_contract,
 )
 from benchmark.cloud_storage import join_s3_uri, list_s3_objects, parse_s3_uri
 from benchmark.provenance import sha256_file, stable_digest
+from cloud_benchmark_app import (
+    parse_args as parse_cloud_application_args,
+    semantic_configuration as cloud_semantic_configuration,
+)
 
 
 BASE_COMMIT = "85bdbaa879fc6a78c5d80256bb677fe2fb297430"
@@ -45,6 +52,7 @@ CP310_WHEEL_RE = re.compile(r"-cp310-cp310-(?:linux|manylinux)[^/]*\.whl$")
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    provided_argv = list(argv) if argv is not None else sys.argv[1:]
     root = Path(__file__).resolve().parent
     parser.add_argument("--base-wheel", type=Path, required=True)
     parser.add_argument("--optimized-wheel", type=Path, required=True)
@@ -60,6 +68,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--actors", type=int, default=4)
     parser.add_argument("--num-partitions", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=2_097_152)
+    parser.add_argument("--pair-mode", choices=PAIR_MODES, default="exact")
+    parser.add_argument("--base-batch-size", type=int)
+    parser.add_argument("--optimized-batch-size", type=int)
+    parser.add_argument(
+        "--base-zero-copy-batch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument(
+        "--optimized-zero-copy-batch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument("--stability-tuning-rationale")
     parser.add_argument("--compression", choices=("none", "zstd"), default="zstd")
     parser.add_argument("--compression-level", type=int, default=1)
     parser.add_argument(
@@ -80,7 +102,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ray-cli", type=Path, default=Path("ray"))
     parser.add_argument("--artifact-root", type=Path)
     parser.add_argument("--execute", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(provided_argv)
 
     if not RUN_ID_RE.fullmatch(args.run_id):
         parser.error("--run-id must be 1-64 shell-safe characters")
@@ -110,6 +132,49 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--num-partitions must be a multiple of --actors")
     if args.expected_input_rows < 1 or args.expected_output_rows < 1:
         parser.error("expected input and output row counts must be positive")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be positive")
+    per_arm = (
+        args.base_batch_size,
+        args.optimized_batch_size,
+        args.base_zero_copy_batch,
+        args.optimized_zero_copy_batch,
+    )
+    if args.pair_mode == "exact":
+        if any(value is not None for value in per_arm):
+            parser.error(
+                "per-arm tokenizer settings require --pair-mode stability-tuned"
+            )
+        if args.stability_tuning_rationale is not None:
+            parser.error("a tuning rationale requires --pair-mode stability-tuned")
+        args.comparison_contract = pair_comparison_contract(
+            mode="exact",
+            base_batch_size=args.batch_size,
+            optimized_batch_size=args.batch_size,
+            base_zero_copy_batch=True,
+            optimized_zero_copy_batch=True,
+        )
+    else:
+        if "--batch-size" in provided_argv:
+            parser.error(
+                "stability-tuned mode requires per-arm batch sizes; remove --batch-size"
+            )
+        if any(value is None for value in per_arm):
+            parser.error(
+                "stability-tuned mode requires explicit base/optimized batch sizes "
+                "and zero-copy flags"
+            )
+        try:
+            args.comparison_contract = pair_comparison_contract(
+                mode="stability-tuned",
+                base_batch_size=args.base_batch_size,
+                optimized_batch_size=args.optimized_batch_size,
+                base_zero_copy_batch=args.base_zero_copy_batch,
+                optimized_zero_copy_batch=args.optimized_zero_copy_batch,
+                rationale=args.stability_tuning_rationale,
+            )
+        except ValueError as error:
+            parser.error(str(error))
     return args
 
 
@@ -382,19 +447,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     template = args.cluster_template.read_text()
     cohort_output_uri = join_s3_uri(args.output_root, args.run_id)
     remote_app = f"{REMOTE_ROOT}/cloud_benchmark_app.py"
-    app_argv = application_argv(
-        remote_app,
-        input_uri=args.input_uri,
-        shuffle=args.shuffle,
-        actors=args.actors,
-        num_partitions=args.num_partitions,
-        batch_size=args.batch_size,
-        compression=args.compression,
-        compression_level=args.compression_level,
-        expected_input_rows=args.expected_input_rows,
-        expected_output_rows=args.expected_output_rows,
-    )
-    app_argv_sha256 = argv_sha256(app_argv)
+    comparison_contract = args.comparison_contract
+    arm_settings = comparison_contract["arms"]
+    app_argv = {
+        version: application_argv(
+            remote_app,
+            input_uri=args.input_uri,
+            shuffle=args.shuffle,
+            actors=args.actors,
+            num_partitions=args.num_partitions,
+            batch_size=arm_settings[version]["batch_size"],
+            zero_copy_batch=arm_settings[version]["tokenizer_zero_copy_batch"],
+            compression=args.compression,
+            compression_level=args.compression_level,
+            expected_input_rows=args.expected_input_rows,
+            expected_output_rows=args.expected_output_rows,
+        )
+        for version in ("base", "optimized")
+    }
+    app_argv_sha256 = {
+        version: argv_sha256(value) for version, value in app_argv.items()
+    }
+    expected_semantic_configuration = {
+        version: cloud_semantic_configuration(
+            parse_cloud_application_args(app_argv[version][1:])
+        )
+        for version in ("base", "optimized")
+    }
+    expected_semantic_configuration_sha256 = {
+        version: stable_digest(configuration)
+        for version, configuration in expected_semantic_configuration.items()
+    }
 
     wheels = {"base": args.base_wheel, "optimized": args.optimized_wheel}
     commits = {"base": args.base_commit, "optimized": args.optimized_commit}
@@ -422,7 +505,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rendered_sha256[version] = hashlib.sha256(rendered.encode()).hexdigest()
 
     plan: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "status": "planned",
         "execute": args.execute,
         "run_id": args.run_id,
@@ -432,8 +515,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "output_rows": args.expected_output_rows,
         },
         "cohort_output_uri": cohort_output_uri,
-        "application_argv": app_argv,
-        "application_argv_sha256": app_argv_sha256,
+        "comparison_contract": comparison_contract,
+        "application_argv_by_arm": app_argv,
+        "application_argv_sha256_by_arm": app_argv_sha256,
+        "semantic_configuration_by_arm": expected_semantic_configuration,
+        "semantic_configuration_sha256_by_arm": (
+            expected_semantic_configuration_sha256
+        ),
         "application_source_sha256": sha256_file(root / "cloud_benchmark_app.py"),
         "application_contract_sha256": sha256_file(root / "benchmark" / "contract.py"),
         "cluster_template": str(args.cluster_template),
@@ -452,20 +540,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "ray_wheel_sha256": wheel_sha256[version],
                 "cluster_config": str(configs[version]),
                 "rendered_cluster_config_sha256": rendered_sha256[version],
+                "application_argv": app_argv[version],
+                "application_argv_sha256": app_argv_sha256[version],
+                "semantic_configuration": expected_semantic_configuration[version],
+                "semantic_configuration_sha256": (
+                    expected_semantic_configuration_sha256[version]
+                ),
+                "declared_tokenizer_configuration": arm_settings[version],
             }
             for version in ("base", "optimized")
         },
         "fairness_gates": {
             "fresh_cluster_per_arm": True,
             "same_application_source": True,
-            "same_application_argv": True,
-            "same_semantic_configuration": True,
+            "same_application_argv": args.pair_mode == "exact",
+            "same_semantic_configuration": args.pair_mode == "exact",
+            "only_reviewed_configuration_differences": True,
+            "required_tuning_rationale": args.pair_mode == "stability-tuned",
             "same_output_prefix_after_cleanup": True,
             "cold_first_then_three_warm": True,
             "validation_after_all_timing": True,
             "same_per_node_s3_kvikio_smoke": True,
         },
     }
+    if args.pair_mode == "exact":
+        # Preserve the original plan fields for exact-mode consumers.
+        plan["application_argv"] = app_argv["base"]
+        plan["application_argv_sha256"] = app_argv_sha256["base"]
     plan["plan_sha256"] = stable_digest(plan)
     _atomic_json(artifact_root / "plan.json", plan)
     if not args.execute:
@@ -476,13 +577,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     for version in ("base", "optimized"):
         _delete_s3_prefix(cohort_output_uri)
         remote_command = _remote_command(
-            argv=app_argv,
+            argv=app_argv[version],
             output_uri=cohort_output_uri,
             result_path=f"{REMOTE_RESULTS}/result.json",
             run_label=f"{args.run_id}-{version}",
             commit=commits[version],
             wheel_sha256=wheel_sha256[version],
-            application_argv_sha256=app_argv_sha256,
+            application_argv_sha256=app_argv_sha256[version],
         )
         results[version] = _launch_arm(
             ray_cli=args.ray_cli,
@@ -501,6 +602,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         expected_optimized_commit=args.optimized_commit,
         expected_base_wheel_sha256=wheel_sha256["base"],
         expected_optimized_wheel_sha256=wheel_sha256["optimized"],
+        comparison_contract=comparison_contract,
     )
     summary["plan_sha256"] = plan["plan_sha256"]
     _atomic_json(artifact_root / "summary.json", summary)
