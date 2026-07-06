@@ -47,6 +47,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     run.add_argument("--actors", type=int, default=4)
     run.add_argument("--num-partitions", type=int, default=8)
     run.add_argument("--batch-size", type=int, default=1_048_576)
+    run.add_argument("--stock-batch-size", type=int)
     run.add_argument("--cluster-cpus", type=int, default=64)
     run.add_argument("--cluster-gpus", type=int, default=4)
     run.add_argument("--gpu-devices", default="0,1,2,3")
@@ -66,6 +67,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--repetitions must be positive")
         if args.num_partitions % args.actors:
             parser.error("--num-partitions must be divisible by --actors")
+        if args.stock_batch_size is not None and args.stock_batch_size < 1:
+            parser.error("--stock-batch-size must be positive")
         if (
             len([item for item in args.gpu_devices.split(",") if item])
             != args.cluster_gpus
@@ -112,12 +115,24 @@ def validate_and_summarize(
     if set(results) != set(VERSIONS) or any(not results[name] for name in VERSIONS):
         raise AssertionError("both stock and candidate results are required")
     flattened = [result for name in VERSIONS for result in results[name]]
-    configurations = {
-        json.dumps(result["semantic_configuration"], sort_keys=True)
-        for result in flattened
-    }
-    if len(configurations) != 1:
-        raise AssertionError("stock and candidate semantic configurations differ")
+    arm_configurations = {}
+    shared_configurations = set()
+    for name in VERSIONS:
+        configurations = {
+            json.dumps(result["semantic_configuration"], sort_keys=True)
+            for result in results[name]
+        }
+        if len(configurations) != 1:
+            raise AssertionError(f"{name} semantic configuration changed across trials")
+        configuration = dict(results[name][0]["semantic_configuration"])
+        arm_configurations[name] = configuration
+        shared_configuration = dict(configuration)
+        shared_configuration.pop("batch_size", None)
+        shared_configurations.add(json.dumps(shared_configuration, sort_keys=True))
+    if len(shared_configurations) != 1:
+        raise AssertionError(
+            "stock and candidate semantic configurations differ beyond batch_size"
+        )
     sources = {
         json.dumps(result["source_sha256"], sort_keys=True) for result in flattened
     }
@@ -251,6 +266,7 @@ def validate_and_summarize(
         "validated": True,
         "runs_per_arm": len(results["stock"]),
         "logical_digest": digest,
+        "semantic_configurations": arm_configurations,
         "pipeline": pipeline_timing,
         "phases": timing_by_phase,
         "cohorts": timing_by_cohort,
@@ -465,6 +481,11 @@ def _run_one(
     output = _output_path(args.output_root, label)
     runtime = stage / ".runtime" / label
     write_complete_marker = runtime / "write-complete"
+    batch_size = (
+        args.stock_batch_size
+        if version == "stock" and args.stock_batch_size is not None
+        else args.batch_size
+    )
     command = [
         str(python.resolve()),
         str(Path(__file__).with_name("pipeline.py")),
@@ -487,7 +508,7 @@ def _run_one(
         "--num-partitions",
         str(args.num_partitions),
         "--batch-size",
-        str(args.batch_size),
+        str(batch_size),
         "--cluster-cpus",
         str(args.cluster_cpus),
         "--cluster-gpus",

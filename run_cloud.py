@@ -236,6 +236,7 @@ def _pipeline_command(
     trial: int,
     commit: str,
     wheel_sha256: str,
+    batch_size: int,
 ) -> str:
     argv = [
         "python",
@@ -261,6 +262,8 @@ def _pipeline_command(
         wheel_sha256,
         "--ray-address",
         "auto",
+        "--batch-size",
+        str(batch_size),
     ]
     return f"cd {REMOTE_ROOT} && PYTHONHASHSEED=0 PYTHONNOUSERSITE=1 {shlex.join(argv)}"
 
@@ -276,6 +279,7 @@ def _launch_arm(
     output_root: str,
     commit: str,
     wheel_sha256: str,
+    batch_size: int,
     local_results: Path,
 ) -> tuple[list[Path], Path]:
     remote = f"{REMOTE_RESULTS}/{cohort}-{arm}"
@@ -317,6 +321,7 @@ def _launch_arm(
                 trial=trial,
                 commit=commit,
                 wheel_sha256=wheel_sha256,
+                batch_size=batch_size,
             )
             orchestrator_started_at_unix_ns = time.time_ns()
             _run(
@@ -361,6 +366,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--candidate-commit", required=True)
     parser.add_argument("--input", required=True)
     parser.add_argument("--output-root", required=True)
+    parser.add_argument("--stock-batch-size", type=int, default=1_048_576)
+    parser.add_argument("--candidate-batch-size", type=int, default=1_048_576)
     parser.add_argument(
         "--run-id", default=time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     )
@@ -385,6 +392,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         parser.error("stock and candidate commits must differ")
     if not args.input.startswith("s3://") or not args.output_root.startswith("s3://"):
         parser.error("cloud input and output must be s3:// URIs")
+    if args.stock_batch_size < 1 or args.candidate_batch_size < 1:
+        parser.error("cloud batch sizes must be positive")
     return args
 
 
@@ -395,6 +404,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "candidate": args.candidate_wheel.resolve(),
     }
     commits = {"stock": args.stock_commit, "candidate": args.candidate_commit}
+    batch_sizes = {
+        "stock": args.stock_batch_size,
+        "candidate": args.candidate_batch_size,
+    }
     hashes = {name: _sha256(path) for name, path in wheels.items()}
     if hashes["stock"] == hashes["candidate"]:
         raise ValueError("stock and candidate wheels are byte-identical")
@@ -437,6 +450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     output_root=run_output,
                     commit=commits[arm],
                     wheel_sha256=hashes[arm],
+                    batch_size=batch_sizes[arm],
                     local_results=stage / "results",
                 )
                 (stock_results if arm == "stock" else candidate_results).extend(results)
@@ -461,6 +475,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "output_cleaned": run_output,
             "commits": commits,
             "wheel_sha256": hashes,
+            "batch_sizes": batch_sizes,
             "cluster_config_sha256": config_hashes,
             "cohort_order": {cohort: list(order) for cohort, order in COHORTS},
         }

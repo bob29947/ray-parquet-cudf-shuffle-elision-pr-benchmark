@@ -34,7 +34,11 @@ def _candidate_map_groups(fn, *, parquet_cudf_shuffle_elision=None, **kwargs):
 def _result(version: str, elapsed: float) -> dict[str, object]:
     candidate = version == "candidate"
     return {
-        "semantic_configuration": {"input": "same", "actors": 4},
+        "semantic_configuration": {
+            "input": "same",
+            "actors": 4,
+            "batch_size": 1_048_576,
+        },
         "source_sha256": {"pipeline.py": "a", "workload.py": "b"},
         "dependencies": {"numpy": "same"},
         "input_identity": [{"path": "input.parquet", "bytes": 10}],
@@ -179,6 +183,21 @@ class BenchmarkTest(unittest.TestCase):
                 {"stock": [stock], "candidate": [candidate]}
             )
 
+    def test_pair_validation_records_batch_only_stock_fallback(self):
+        stock = _result("stock", 80.0)
+        candidate = _result("candidate", 10.0)
+        stock["semantic_configuration"]["batch_size"] = 524_288
+        summary = run_pair.validate_and_summarize(
+            {"stock": [stock], "candidate": [candidate]}
+        )
+        self.assertEqual(
+            summary["semantic_configurations"]["stock"]["batch_size"], 524_288
+        )
+        self.assertEqual(
+            summary["semantic_configurations"]["candidate"]["batch_size"],
+            1_048_576,
+        )
+
     def test_pair_validation_rejects_noncanonical_output(self):
         for field, value, message in (
             ("rows", run_pair.EXPECTED_OUTPUT_ROWS - 1, "expected 1229748"),
@@ -222,8 +241,7 @@ class BenchmarkTest(unittest.TestCase):
     def test_elapsed_to_marker_excludes_later_validation(self):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / "write-complete"
-            started_at_unix_ns = time.time_ns()
-            time.sleep(0.002)
+            started_at_unix_ns = time.time_ns() - 1_000_000_000
             marker.touch()
             elapsed = run_pair._elapsed_to_marker(started_at_unix_ns, marker)
             self.assertGreater(elapsed, 0)

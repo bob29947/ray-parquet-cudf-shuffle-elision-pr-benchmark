@@ -40,12 +40,16 @@ python run_pair.py run \
   --stock-python /path/to/stock/bin/python \
   --candidate-python /path/to/candidate/bin/python \
   --input /raid/spark-team/bobbwang/projects/ray-parquet-metadata-optimizer-benchmark/generated-data/steady-v3-x2 \
-  --output-root /raid/spark-team/bobbwang/projects/ray-parquet-cudf-shuffle-elision-pr-benchmark-output
+  --output-root /raid/spark-team/bobbwang/projects/ray-parquet-cudf-shuffle-elision-pr-benchmark-output \
+  --stock-batch-size 524288
 ```
 
 The default is three alternating fresh runs per arm on GPUs 0-3, with four
-actors, eight partitions, and 1,048,576-row tokenizer batches. A stock failure
-fails the command; the runner never changes settings or retries silently.
+actors, eight partitions, and 1,048,576-row candidate tokenizer batches. The
+exact-base stock wheel intermittently fails cuDF Arrow conversion at that batch
+size, so the command explicitly gives stock 524,288 rows. This is the only
+arm-specific semantic setting and is recorded in `summary.json`; the runner
+never changes settings or retries silently.
 Process E2E is measured from launch to a filesystem marker written immediately
 after `write_parquet` returns. The mandatory digest scan runs afterward and is
 not counted as application runtime.
@@ -76,6 +80,9 @@ read, one cold run, and three warm runs. It waits for exactly four live nodes,
 and the run-specific S3 output prefix is deleted after its digest is recorded.
 The cluster uses the exact shared pins in
 `environment/cloud-py311.requirements.txt`; both arms use the same file.
+Cloud defaults both arms to 1,048,576-row batches. If stock fails there too,
+`--stock-batch-size` can select its safe value without slowing the candidate;
+both values are recorded in the results and cloud manifest.
 
 `run_pair.py` requires identical semantic settings and source hashes, an exact
 logical digest match, a stock hash shuffle, and exactly one candidate
