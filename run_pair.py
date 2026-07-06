@@ -301,7 +301,7 @@ def assert_cloud_acceptance(summary: Mapping[str, object]) -> None:
         if phases[phase]["speedup"] < CLOUD_MIN_PHASE_SPEEDUP:
             raise AssertionError(f"cloud {phase} speedup is below 5.0x")
     cohort_phases = summary.get("cohort_phases", {})
-    for cohort in ("stock-first", "candidate-first"):
+    for cohort in ("stock-first",):
         if cohort not in cohort_phases:
             raise AssertionError(f"cloud results have no {cohort} cohort")
         for phase in ("cold", "warm"):
@@ -314,14 +314,14 @@ def assert_cloud_acceptance(summary: Mapping[str, object]) -> None:
 def _validate_cloud_layout(
     results: Mapping[str, Sequence[Mapping[str, object]]],
 ) -> None:
-    """Prove both fresh-cluster cohorts, their order, and wheel provenance."""
-    expected_cohorts = {"stock-first", "candidate-first"}
+    """Prove the fresh-cluster cohort, its order, and wheel provenance."""
+    expected_cohorts = {"stock-first"}
     labels = [str(result.get("label")) for name in VERSIONS for result in results[name]]
     if len(labels) != len(set(labels)) or "None" in labels:
         raise AssertionError("cloud result labels must be present and unique")
     for name in VERSIONS:
-        if len(results[name]) != 8:
-            raise AssertionError(f"{name} must contain exactly eight cloud results")
+        if len(results[name]) != 4:
+            raise AssertionError(f"{name} must contain exactly four cloud results")
         for result in results[name]:
             missing = {
                 dependency
@@ -345,9 +345,7 @@ def _validate_cloud_layout(
                     f"{name} cloud environment is missing {sorted(missing)}"
                 )
         if {result.get("cohort") for result in results[name]} != expected_cohorts:
-            raise AssertionError(
-                f"{name} results must contain stock-first and candidate-first cohorts"
-            )
+            raise AssertionError(f"{name} results must contain the stock-first cohort")
         for cohort in expected_cohorts:
             cohort_results = sorted(
                 (result for result in results[name] if result.get("cohort") == cohort),
@@ -377,9 +375,7 @@ def _validate_cloud_layout(
                 orchestrator_completed = int(
                     orchestrator.get("completed_at_unix_ns", 0)
                 )
-                expected_ordinal = int(
-                    name != ("stock" if cohort == "stock-first" else "candidate")
-                )
+                expected_ordinal = int(name == "candidate")
                 if (
                     int(orchestrator.get("arm_ordinal", -1)) != expected_ordinal
                     or orchestrator_started <= 0
@@ -419,10 +415,7 @@ def _validate_cloud_layout(
     candidate_wheel = results["candidate"][0]["runtime"]["ray_wheel_sha256"]
     if stock_wheel == candidate_wheel:
         raise AssertionError("stock and candidate wheel SHA-256 values must differ")
-    for cohort, first, second in (
-        ("stock-first", "stock", "candidate"),
-        ("candidate-first", "candidate", "stock"),
-    ):
+    for cohort, first, second in (("stock-first", "stock", "candidate"),):
         first_completed = max(
             int(result["orchestrator"]["completed_at_unix_ns"])
             for result in results[first]

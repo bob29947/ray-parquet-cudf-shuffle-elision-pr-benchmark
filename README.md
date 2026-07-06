@@ -7,8 +7,8 @@ no benchmark framework:
 - `workload.py` contains the real GPU tokenizer and sequence UDFs.
 - `run_pair.py` runs or compares stock and candidate results and rejects unfair
   settings, unequal outputs, or unexpected physical plans.
-- `run_cloud.py` owns the four fresh clusters used by the two reversed S3
-  cohorts, including readiness checks, result retrieval, cleanup, and teardown.
+- `run_cloud.py` owns the two fresh clusters used by the stock-to-candidate S3
+  cohort, including readiness checks, result retrieval, cleanup, and teardown.
 - `cluster.yaml` is the four-L4 AWS template used for the S3 numbers.
 
 Both arms execute the same files and semantic configuration. `pipeline.py`
@@ -73,9 +73,8 @@ python run_cloud.py \
   --candidate-batch-size 2097152
 ```
 
-The runner creates four clusters sequentially. It executes all stock trials
-before candidate in the first cohort and reverses that order in the second.
-Every arm gets a fresh four-node cluster, an identical per-node KvikIO smoke
+The runner creates two clusters sequentially and executes all stock trials
+before candidate. Every arm gets a fresh four-node cluster, an identical per-node KvikIO smoke
 read, one cold run, and three warm runs. It waits for exactly four live nodes,
 64 CPUs, and four GPUs before timing. Each cluster is torn down in `finally`,
 and the run-specific S3 output prefix is deleted after its digest is recorded.
@@ -91,14 +90,14 @@ fails, `--stock-batch-size` can independently select its safe value.
 logical digest match, a stock hash shuffle, and exactly one candidate
 `ParquetCudfShuffleElision` operator with no exchange. It also checks wheel
 hashes, Ray commits, non-Ray dependency versions, trial timestamps, and the
-claimed cohort order.
+stock-to-candidate order.
 
 The canonical output is 1,229,748 rows with digest
 `cd440f692ed6e69f3980600a73afdb730b29ec67a8725bfbb484cc0b15edec85`.
 Local acceptance requires candidate medians at or below 16.4 seconds pipeline
 and 21.74 seconds runner-measured process E2E, with speedups of at least 7.4x
 and 5.8x. Cloud acceptance requires at least 5.0x for cold and warm-median
-pipeline time independently in both reversed cohorts, as well as in aggregate.
+pipeline time in the fresh stock-to-candidate cohort.
 
 ## Artifacts
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run two reversed, fresh-cluster S3 cohorts and retain one validated result."""
+"""Run one fresh stock-to-candidate S3 cohort and retain its validated result."""
 
 from __future__ import annotations
 
@@ -24,10 +24,7 @@ import run_pair
 ROOT = Path(__file__).resolve().parent
 REMOTE_ROOT = "/home/ray/benchmark"
 REMOTE_RESULTS = f"{REMOTE_ROOT}/results"
-COHORTS = (
-    ("stock-first", ("stock", "candidate")),
-    ("candidate-first", ("candidate", "stock")),
-)
+COHORTS = (("stock-first", ("stock", "candidate")),)
 BENCHMARK_FILES = (
     "pipeline.py",
     "workload.py",

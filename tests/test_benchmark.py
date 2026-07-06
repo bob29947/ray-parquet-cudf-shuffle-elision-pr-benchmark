@@ -282,7 +282,7 @@ class BenchmarkTest(unittest.TestCase):
                     "cold": {"speedup": 5.0},
                     "warm": {"speedup": 6.0},
                 }
-                for cohort in ("stock-first", "candidate-first")
+                for cohort in ("stock-first",)
             },
         }
         run_pair.assert_cloud_acceptance(passing)
@@ -296,21 +296,20 @@ class BenchmarkTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "stock-first cold"):
             run_pair.assert_cloud_acceptance(failing)
 
-    def test_cloud_layout_proves_reversed_order_and_wheel_identity(self):
+    def test_cloud_layout_proves_stock_first_order_and_wheel_identity(self):
         results = _cloud_results()
         run_pair._validate_cloud_layout(results)
-        candidate_completed = max(
+        stock_completed = max(
             result["orchestrator"]["completed_at_unix_ns"]
-            for result in results["candidate"]
-            if result["cohort"] == "candidate-first"
+            for result in results["stock"]
         )
-        results["stock"][4]["orchestrator"]["started_at_unix_ns"] = (
-            candidate_completed - 50
+        results["candidate"][0]["orchestrator"]["started_at_unix_ns"] = (
+            stock_completed - 50
         )
-        results["stock"][4]["orchestrator"]["completed_at_unix_ns"] = (
-            candidate_completed + 50
+        results["candidate"][0]["orchestrator"]["completed_at_unix_ns"] = (
+            stock_completed + 50
         )
-        with self.assertRaisesRegex(AssertionError, "candidate-first"):
+        with self.assertRaisesRegex(AssertionError, "stock-first"):
             run_pair._validate_cloud_layout(results)
 
     def test_cloud_summary_keeps_phase_by_cohort(self):
