@@ -28,6 +28,13 @@ COHORTS = (
     ("stock-first", ("stock", "candidate")),
     ("candidate-first", ("candidate", "stock")),
 )
+BENCHMARK_FILES = (
+    "pipeline.py",
+    "workload.py",
+    "run_pair.py",
+    "run_cloud.py",
+    "environment/cloud-py311.requirements.txt",
+)
 
 
 def _sha256(path: Path) -> str:
@@ -52,12 +59,13 @@ def _render_config(
     template: str,
     *,
     cluster_name: str,
+    benchmark_directory: Path,
     wheel_directory: Path,
     wheel_name: str,
 ) -> str:
     replacements = {
         "__CLUSTER_NAME__": cluster_name,
-        "__BENCHMARK_DIRECTORY__": str(ROOT),
+        "__BENCHMARK_DIRECTORY__": str(benchmark_directory),
         "__RAY_WHEEL_DIRECTORY__": str(wheel_directory),
         "__RAY_WHEEL_FILE__": wheel_name,
     }
@@ -69,6 +77,14 @@ def _render_config(
     if leftovers:
         raise ValueError(f"unrendered cluster placeholders: {sorted(set(leftovers))}")
     return template
+
+
+def _stage_benchmark_source(destination: Path) -> Path:
+    for relative in BENCHMARK_FILES:
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, target)
+    return destination
 
 
 def _join_s3(root: str, *pieces: object) -> str:
@@ -414,6 +430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_output = _join_s3(args.output_root, args.run_id)
     _delete_s3_prefix(run_output)
     stage = Path(tempfile.mkdtemp(prefix=".cloud-run-", dir=ROOT))
+    benchmark_directory = _stage_benchmark_source(stage / "benchmark")
     stock_results: list[Path] = []
     candidate_results: list[Path] = []
     preflights: list[tuple[str, str, Path]] = []
@@ -431,6 +448,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rendered = _render_config(
                     template,
                     cluster_name=cluster_name,
+                    benchmark_directory=benchmark_directory,
                     wheel_directory=wheel_directory,
                     wheel_name=mounted_wheel.name,
                 )

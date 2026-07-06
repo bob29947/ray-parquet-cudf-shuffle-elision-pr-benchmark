@@ -339,6 +339,16 @@ class BenchmarkTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Python overlay"):
                 run_cloud._reject_overlay_wheel(wheel)
 
+    def test_cloud_mount_contains_only_runtime_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = run_cloud._stage_benchmark_source(Path(directory) / "mount")
+            files = sorted(
+                str(path.relative_to(destination))
+                for path in destination.rglob("*")
+                if path.is_file()
+            )
+            self.assertEqual(files, sorted(run_cloud.BENCHMARK_FILES))
+
 
 if __name__ == "__main__":
     unittest.main()
