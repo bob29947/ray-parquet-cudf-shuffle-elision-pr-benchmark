@@ -1,7 +1,13 @@
 # Parquet/cuDF shuffle-elision benchmark
 
-This is the review benchmark for the Ray proof of concept. There is deliberately
-no benchmark framework:
+This is the review benchmark for the Ray proof of concept. Start with:
+
+- [`RESULTS.md`](RESULTS.md) records the accepted cloud measurements,
+  correctness evidence, provenance, and limitations.
+- [`DESIGN.md`](DESIGN.md) explains the Ray API, planner, cost model, runtime,
+  fallback behavior, file changes, and tests.
+
+There is deliberately no benchmark framework:
 
 - `pipeline.py` shows the complete Ray Data pipeline.
 - `workload.py` contains the real GPU tokenizer and sequence UDFs.
@@ -11,9 +17,10 @@ no benchmark framework:
   cohort, including readiness checks, result retrieval, cleanup, and teardown.
 - `cluster.yaml` is the four-L4 AWS template used for the S3 numbers.
 
-Both arms execute the same files and semantic configuration. `pipeline.py`
-looks for the named `parquet_cudf_shuffle_elision` parameter. Stock Ray omits
-the unsupported argument; candidate Ray receives the explicit
+Both arms execute the same files and recorded semantic configuration except for
+the explicitly recorded tokenizer batch size. `pipeline.py` looks for the named
+`parquet_cudf_shuffle_elision` parameter. Stock Ray omits the unsupported
+argument; candidate Ray receives the explicit
 `ParquetCudfShuffleElisionConfig`. There are no hidden attributes, DataContext
 feature flags, packed-writer changes, version checks, or automatic tuning.
 
@@ -83,11 +90,14 @@ The cluster uses the exact shared pins in
 The L4 run keeps stock at 1,048,576 rows and uses the faster 2,097,152-row
 candidate batch. The candidate's 1,048,576-row cold run was correct but reached
 only 4.82x, while the larger batch reduced local candidate time without changing
-the digest. Both values are recorded in the results and cloud manifest. If stock
-fails, `--stock-batch-size` can independently select its safe value.
+the digest. The final stock and candidate batch sizes are recorded in every
+retained result and the cloud manifest; the earlier 4.82x run is tuning context
+only. If stock fails, `--stock-batch-size` can independently select its safe
+value.
 
-`run_pair.py` requires identical semantic settings and source hashes, an exact
-logical digest match, a stock hash shuffle, and exactly one candidate
+`run_pair.py` requires identical recorded semantic settings except for batch
+size, identical source hashes, an exact logical digest match, a stock
+hash shuffle, and exactly one candidate
 `ParquetCudfShuffleElision` operator with no exchange. It also checks wheel
 hashes, Ray commits, non-Ray dependency versions, trial timestamps, and the
 stock-to-candidate order.
@@ -113,11 +123,13 @@ artifacts/current/
   preflight/*.json
 ```
 
-Runs stage beside `current` and promote only after all checks pass. A successful
-run replaces the prior set; failed and intermediate staging directories are
-removed. Therefore the final cloud comparison replaces the earlier local
-comparison instead of accumulating history. Artifacts, outputs, wheels,
-environments, and generated data are all gitignored.
+Validated arm results stage beside `current` and are promoted only after the
+comparison checks pass. `run_cloud.py` then adds the preflight records and
+`cloud-manifest.json`. A successful run replaces the prior set; failed and
+intermediate staging directories are removed. Therefore the final cloud
+comparison replaces the earlier local comparison instead of accumulating
+history. Artifacts, outputs, wheels, environments, and generated data are all
+gitignored.
 
 Run dependency-light checks with:
 
