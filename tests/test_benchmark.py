@@ -214,6 +214,7 @@ class BenchmarkTest(unittest.TestCase):
                 parent = link.parent
                 self.assertTrue(link.is_symlink())
                 self.assertEqual(link.resolve(), target.resolve())
+                self.assertNotEqual(link.absolute(), target.resolve())
                 self.assertLess(len(str(link / "session" / "sockets" / "raylet")), 107)
             self.assertFalse(parent.exists())
 

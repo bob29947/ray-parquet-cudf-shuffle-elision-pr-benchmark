@@ -372,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
         init_kwargs.update(num_cpus=args.cluster_cpus, num_gpus=args.cluster_gpus)
         if args.ray_temp_dir:
             args.ray_temp_dir.mkdir(parents=True, exist_ok=True)
-            init_kwargs["_temp_dir"] = str(args.ray_temp_dir.resolve())
+            init_kwargs["_temp_dir"] = str(args.ray_temp_dir.absolute())
     ray.init(**init_kwargs)
     if (
         args.expected_ray_commit
