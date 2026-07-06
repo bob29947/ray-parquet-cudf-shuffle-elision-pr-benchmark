@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -217,6 +218,17 @@ class BenchmarkTest(unittest.TestCase):
                 self.assertNotEqual(link.absolute(), target.resolve())
                 self.assertLess(len(str(link / "session" / "sockets" / "raylet")), 107)
             self.assertFalse(parent.exists())
+
+    def test_elapsed_to_marker_excludes_later_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "write-complete"
+            started_at_unix_ns = time.time_ns()
+            time.sleep(0.002)
+            marker.touch()
+            elapsed = run_pair._elapsed_to_marker(started_at_unix_ns, marker)
+            self.assertGreater(elapsed, 0)
+            with self.assertRaisesRegex(RuntimeError, "did not record"):
+                run_pair._elapsed_to_marker(started_at_unix_ns, marker.parent / "none")
 
     def test_local_acceptance_gates_pass_and_fail(self):
         passing = {

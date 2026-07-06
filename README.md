@@ -46,6 +46,9 @@ python run_pair.py run \
 The default is three alternating fresh runs per arm on GPUs 0-3, with four
 actors, eight partitions, and 1,048,576-row tokenizer batches. A stock failure
 fails the command; the runner never changes settings or retries silently.
+Process E2E is measured from launch to a filesystem marker written immediately
+after `write_parquet` returns. The mandatory digest scan runs afterward and is
+not counted as application runtime.
 
 ## Cloud S3 pair
 

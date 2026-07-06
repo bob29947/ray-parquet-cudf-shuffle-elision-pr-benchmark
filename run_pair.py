@@ -440,6 +440,17 @@ def _short_ray_temp(target: Path) -> Iterator[Path]:
         shutil.rmtree(parent, ignore_errors=True)
 
 
+def _elapsed_to_marker(started_at_unix_ns: int, marker: Path) -> float:
+    try:
+        completed_at_unix_ns = marker.stat().st_mtime_ns
+    except FileNotFoundError as error:
+        raise RuntimeError("pipeline did not record write completion") from error
+    elapsed = (completed_at_unix_ns - started_at_unix_ns) / 1_000_000_000
+    if elapsed <= 0:
+        raise RuntimeError("pipeline write-completion marker predates process start")
+    return elapsed
+
+
 def _run_one(
     *,
     python: Path,
@@ -453,6 +464,7 @@ def _run_one(
     log_path = stage / version / f"{ordinal:02d}.log"
     output = _output_path(args.output_root, label)
     runtime = stage / ".runtime" / label
+    write_complete_marker = runtime / "write-complete"
     command = [
         str(python.resolve()),
         str(Path(__file__).with_name("pipeline.py")),
@@ -482,6 +494,8 @@ def _run_one(
         str(args.cluster_gpus),
         "--ray-temp-dir",
         str(runtime),
+        "--write-complete-marker",
+        str(write_complete_marker),
         "--compression",
         args.compression,
         "--compression-level",
@@ -493,7 +507,7 @@ def _run_one(
     with _short_ray_temp(runtime) as short_runtime:
         command[command.index("--ray-temp-dir") + 1] = str(short_runtime)
         with log_path.open("w") as log:
-            process_started = time.perf_counter()
+            process_started_at_unix_ns = time.time_ns()
             completed = subprocess.run(
                 command,
                 cwd=Path(__file__).parent,
@@ -503,7 +517,11 @@ def _run_one(
                 text=True,
                 check=False,
             )
-            process_end_to_end_s = time.perf_counter() - process_started
+        process_end_to_end_s = (
+            _elapsed_to_marker(process_started_at_unix_ns, write_complete_marker)
+            if completed.returncode == 0
+            else None
+        )
     shutil.rmtree(runtime, ignore_errors=True)
     if not output.startswith("s3://"):
         shutil.rmtree(output, ignore_errors=True)

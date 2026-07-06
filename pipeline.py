@@ -55,6 +55,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cluster-gpus", type=int, default=4)
     parser.add_argument("--ray-address", default=None)
     parser.add_argument("--ray-temp-dir", type=Path)
+    parser.add_argument("--write-complete-marker", type=Path)
     parser.add_argument("--compression", choices=("none", "zstd"), default="zstd")
     parser.add_argument("--compression-level", type=int, default=1)
     args = parser.parse_args(argv)
@@ -403,6 +404,9 @@ def main(argv: list[str] | None = None) -> int:
             writer_args["compression_level"] = args.compression_level
         dataset.write_parquet(args.output, **writer_args)
         elapsed = time.perf_counter() - started
+        if args.write_complete_marker:
+            args.write_complete_marker.parent.mkdir(parents=True, exist_ok=True)
+            args.write_complete_marker.touch()
         stats = dataset.stats()
         input_after = input_identity(args.input)
         if input_after != input_before:
