@@ -28,8 +28,6 @@ PROJECTION: Final[tuple[str, ...]] = (
     "MCC",
 )
 GROUP_KEYS: Final[tuple[str, str]] = ("User", "Card")
-# Keep fixed vocabularies compact; one value per line obscures the workload.
-# fmt: off
 TOKEN_COLUMNS: Final[tuple[str, ...]] = tuple(f"token_{index:02d}" for index in range(12))
 
 MERCHANT_HASH_SIZE: Final[int] = 2_000
@@ -81,12 +79,9 @@ ALL_STATES: Final[tuple[str, ...]] = (
     "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
     "DC", "PR", "VI", "GU", "AS", "MP", "XX", "ONLINE",
 )
-# fmt: on
 
 
-def integer_mod_merchant_bucket(
-    values: np.ndarray, size: int = MERCHANT_HASH_SIZE
-) -> np.ndarray:
+def integer_mod_merchant_bucket(values: np.ndarray, size: int = MERCHANT_HASH_SIZE) -> np.ndarray:
     """Pure reference for the data-independent merchant mapping."""
     if size < 1:
         raise ValueError("merchant hash size must be positive")
@@ -139,9 +134,7 @@ class OptimalCudfTokenizer:
             raise ValueError("token vocabulary does not fit in uint16")
 
         cat_labels = sorted({label for _, _, label in INDUSTRY_RANGES}) + ["GENERAL"]
-        cat_index = {
-            label: index for index, label in enumerate(dict.fromkeys(cat_labels))
-        }
+        cat_index = {label: index for index, label in enumerate(dict.fromkeys(cat_labels))}
         self.cat_default = cat_index["GENERAL"]
         cat_lookup = np.full(10_000, self.cat_default, dtype=np.int32)
         for low, high, label in INDUSTRY_RANGES:
@@ -160,9 +153,7 @@ class OptimalCudfTokenizer:
         self.mcc_lookup = cp.asarray(mcc_lookup)
 
         chip_labels = sorted(set(CHIP_MAPPING.values())) + ["UNK"]
-        chip_index = {
-            label: index for index, label in enumerate(dict.fromkeys(chip_labels))
-        }
+        chip_index = {label: index for index, label in enumerate(dict.fromkeys(chip_labels))}
         self.chip_default = chip_index["UNK"]
         self.chip_index = {
             raw: chip_index.get(label, self.chip_default)
@@ -205,9 +196,9 @@ class OptimalCudfTokenizer:
         token_ids[:, 0] = self.offset["amt"] + amount_bin.to_cupy()
 
         merchant = frame["Merchant Name"].fillna(0).astype("int64")
-        token_ids[:, 1] = (
-            self.offset["merch"] + (merchant.abs() % self.merchant_hash_size).to_cupy()
-        )
+        token_ids[:, 1] = self.offset["merch"] + (
+            merchant.abs() % self.merchant_hash_size
+        ).to_cupy()
 
         mcc = frame["MCC"].fillna(-1).astype("int64").to_cupy()
         valid_mcc = (mcc >= 0) & (mcc < len(self.mcc_lookup))
@@ -255,16 +246,15 @@ class OptimalCudfTokenizer:
 
         state = frame["Merchant State"].fillna("XX").astype(str).str.upper().str.strip()
         state = state.where(state != "", "XX")
-        state_index = (
-            state.map(self.state_index).fillna(self.state_default).astype("int16")
-        )
+        state_index = state.map(self.state_index).fillna(self.state_default).astype("int16")
         token_ids[:, 10] = self.offset["state"] + state_index.to_cupy()
         token_ids[:, 11] = self.offset["cust"] + user.clip(0, 2_999).to_cupy()
 
         txn_order = (
-            (((year_cp.astype(cp.int64) * 13 + month_cp) * 32 + day_cp) * 24 + hour_cp)
-            * 60
-        ) + minute.to_cupy()
+            ((((year_cp.astype(cp.int64) * 13 + month_cp) * 32 + day_cp) * 24 + hour_cp)
+            * 60)
+            + minute.to_cupy()
+        )
         output = cudf.DataFrame({"User": user, "Card": card, "txn_order": txn_order})
         for index, name in enumerate(TOKEN_COLUMNS):
             output[name] = token_ids[:, index]
@@ -275,7 +265,7 @@ class OptimalCudfTokenizer:
 
 _SEQUENCE_SCATTER_KERNEL = None
 _PARTITION_SEQUENCE_SCATTER_KERNEL = None
-_SEQUENCE_SCATTER_SOURCE = r"""extern "C" __global__
+_SEQUENCE_SCATTER_SOURCE = r'''extern "C" __global__
 void scatter_sorted_tokens(
     const unsigned short* tokens,
     const int* order,
@@ -312,9 +302,9 @@ void scatter_sorted_tokens(
         output[((long long)sequence) * sequence_length] = bos;
     }
 }
-"""
+'''
 
-_PARTITION_SEQUENCE_SCATTER_SOURCE = r"""extern "C" __global__
+_PARTITION_SEQUENCE_SCATTER_SOURCE = r'''extern "C" __global__
 void scatter_segmented_tokens(
     const unsigned short* tokens,
     long long row_stride,
@@ -374,7 +364,7 @@ void scatter_segmented_tokens(
         }
     }
 }
-"""
+'''
 
 
 def _get_sequence_scatter_kernel(cp):
@@ -415,7 +405,9 @@ def build_sequences_gpu(
     if rows == 0:
         return {"input_ids": np.zeros((0, sequence_length), dtype=np.uint16)}
 
-    unsorted_tokens = group[list(TOKEN_COLUMNS)].to_cupy().astype(cp.uint16, copy=False)
+    unsorted_tokens = group[list(TOKEN_COLUMNS)].to_cupy().astype(
+        cp.uint16, copy=False
+    )
     # Exchange implementations don't promise the same incoming order for rows
     # with an equal timestamp. Make the UDF's ordering structural: time first,
     # followed by token_00 .. token_11. Rows equal on every key are identical
@@ -434,7 +426,10 @@ def build_sequences_gpu(
         # int64/uint16 schema above.
         transaction_order = group["txn_order"].astype("int64").to_cupy()
         sort_keys = cp.stack(
-            [unsorted_tokens[:, index] for index in reversed(range(len(TOKEN_COLUMNS)))]
+            [
+                unsorted_tokens[:, index]
+                for index in reversed(range(len(TOKEN_COLUMNS)))
+            ]
             + [transaction_order],
             axis=0,
         )
@@ -508,7 +503,9 @@ def build_sequences_partition_gpu(
         raise ValueError("partition group boundaries must be strictly increasing")
     num_groups = len(boundaries) - 1
     if int(context.num_groups) != num_groups:
-        raise ValueError("partition context group count does not match its boundaries")
+        raise ValueError(
+            "partition context group count does not match its boundaries"
+        )
     if num_groups == 0:
         return {"input_ids": np.zeros((0, sequence_length), dtype=np.uint16)}
     if len(batch) > np.iinfo(np.int32).max:
@@ -530,8 +527,12 @@ def build_sequences_partition_gpu(
 
         return iter_groups()
 
-    values, value_metadata = batch.loc[:, list(TOKEN_COLUMNS)].to_pylibcudf(copy=False)
-    keys, _ = batch.loc[:, ["txn_order", *TOKEN_COLUMNS]].to_pylibcudf(copy=False)
+    values, value_metadata = batch.loc[
+        :, list(TOKEN_COLUMNS)
+    ].to_pylibcudf(copy=False)
+    keys, _ = batch.loc[
+        :, ["txn_order", *TOKEN_COLUMNS]
+    ].to_pylibcudf(copy=False)
     device_boundaries = cp.asarray(boundaries, dtype=cp.int32)
     sorted_values = plc.sorting.segmented_sort_by_key(
         values,
@@ -540,11 +541,9 @@ def build_sequences_partition_gpu(
         [plc.types.Order.ASCENDING] * (len(TOKEN_COLUMNS) + 1),
         [plc.types.NullOrder.AFTER] * (len(TOKEN_COLUMNS) + 1),
     )
-    sorted_tokens = (
-        cudf.DataFrame.from_pylibcudf(sorted_values, value_metadata)
-        .to_cupy()
-        .astype(cp.uint16, copy=False)
-    )
+    sorted_tokens = cudf.DataFrame.from_pylibcudf(
+        sorted_values, value_metadata
+    ).to_cupy().astype(cp.uint16, copy=False)
 
     counts = np.diff(boundaries)
     sequence_counts = (counts + chunk_size - 1) // chunk_size
@@ -557,7 +556,9 @@ def build_sequences_partition_gpu(
         output = cp.empty((output_rows, sequence_length), dtype=cp.uint16)
         initialize_final_tail = 1
     else:
-        output = cp.full((output_rows, sequence_length), PAD_TOKEN_ID, dtype=cp.uint16)
+        output = cp.full(
+            (output_rows, sequence_length), PAD_TOKEN_ID, dtype=cp.uint16
+        )
         initialize_final_tail = 0
 
     scatter = _get_partition_sequence_scatter_kernel(cp)
