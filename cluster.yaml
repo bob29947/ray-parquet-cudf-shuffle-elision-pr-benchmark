@@ -1,0 +1,105 @@
+# Render the four placeholders once for stock and once for candidate. The only
+# arm-specific values are cluster name and Ray wheel; every workload setting is
+# passed to the same pipeline.py.
+cluster_name: __CLUSTER_NAME__
+max_workers: 3
+upscaling_speed: 1.0
+idle_timeout_minutes: 30
+
+provider:
+  type: aws
+  region: us-west-2
+  availability_zone: us-west-2d
+  cache_stopped_nodes: false
+
+auth:
+  ssh_user: ubuntu
+
+docker:
+  image: rayproject/ray:2.55.1-py311
+  container_name: ray_container
+  pull_before_run: true
+  run_options:
+    - --gpus all
+    - --shm-size=24gb
+    - --ulimit nofile=65536:65536
+    - --env AWS_DEFAULT_REGION=us-west-2
+    - -v /opt/dlami/nvme:/mnt/nvme
+
+available_node_types:
+  ray.head:
+    resources: {}
+    node_config: &node_config
+      InstanceType: g6.4xlarge
+      ImageId: ami-0784c1a0dc19c0265
+      SubnetId: subnet-05c06444e737aa34a
+      SecurityGroupIds: [sg-0d659e94a2ffc5ded]
+      IamInstanceProfile:
+        Arn: arn:aws:iam::503960270539:instance-profile/ray-autoscaler-v1
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 2
+        HttpTokens: required
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            DeleteOnTermination: true
+            Encrypted: true
+            VolumeSize: 100
+            VolumeType: gp3
+  ray.worker:
+    min_workers: 3
+    max_workers: 3
+    resources: {}
+    node_config: *node_config
+
+head_node_type: ray.head
+
+file_mounts:
+  /home/ray/benchmark: __BENCHMARK_DIRECTORY__
+  /home/ray/wheel: __RAY_WHEEL_DIRECTORY__
+
+rsync_exclude:
+  - .git
+  - .envs
+  - .worktrees
+  - artifacts
+  - generated-data
+  - wheels
+  - __pycache__
+  - "*.pyc"
+  - ".cloud-run-*"
+
+initialization_commands:
+  - |
+    set -e
+    sudo mkdir -p /opt/dlami/nvme
+    if ! mountpoint -q /opt/dlami/nvme; then
+      ROOT=$(findmnt -no SOURCE /)
+      ROOT_DISK=$(lsblk -no PKNAME "$ROOT" | head -1)
+      for DEVICE in $(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}'); do
+        [ "$(basename "$DEVICE")" = "$ROOT_DISK" ] && continue
+        lsblk -no MOUNTPOINT "$DEVICE" | grep -q . && continue
+        sudo mkfs.ext4 -F -E nodiscard "$DEVICE"
+        sudo mount "$DEVICE" /opt/dlami/nvme
+        break
+      done
+    fi
+    sudo chmod 1777 /opt/dlami/nvme
+    mountpoint -q /opt/dlami/nvme
+
+setup_commands:
+  - python -m pip install --upgrade "ray[default,data] @ file:///home/ray/wheel/__RAY_WHEEL_FILE__"
+  - python -m pip install --upgrade -r /home/ray/benchmark/environment/cloud-py311.requirements.txt
+  - python -m pip check
+  - python -c "import boto3,cudf,cupy,kvikio,numpy,pyarrow,ray,s3fs; print(ray.__version__, ray.__commit__, cudf.__version__, kvikio.__version__)"
+
+head_start_ray_commands:
+  - ray stop
+  - mkdir -p /mnt/nvme/ray/spill
+  - ray start --head --port=6379 --autoscaling-config=~/ray_bootstrap_config.yaml --dashboard-host=0.0.0.0 --temp-dir=/mnt/nvme/ray --object-spilling-directory=/mnt/nvme/ray/spill
+
+worker_start_ray_commands:
+  - ray stop
+  - mkdir -p /mnt/nvme/ray/spill
+  - ray start --address=$RAY_HEAD_IP:6379 --temp-dir=/mnt/nvme/ray --object-spilling-directory=/mnt/nvme/ray/spill

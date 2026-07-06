@@ -1,4 +1,4 @@
-"""The application-level tokenizer and sequence-building contract.
+"""GPU tokenizer and sequence builder used by the benchmark pipeline.
 
 This module deliberately has no Ray, cuDF, or CuPy imports at module import time.
 Ray workers import GPU libraries only after a GPU resource has been assigned.
@@ -119,8 +119,6 @@ def _vocab_layout(merchant_hash_size: int) -> dict[str, int]:
 
 class OptimalCudfTokenizer:
     """Row-preserving, data-independent, GPU transaction tokenizer."""
-
-    __ray_data_preserves_partitioning__ = ("User",)
 
     def __init__(self, merchant_hash_size: int = MERCHANT_HASH_SIZE):
         import cudf
@@ -263,11 +261,6 @@ class OptimalCudfTokenizer:
         if len(output) != input_rows:
             raise AssertionError("row-preserving tokenizer changed the row count")
         return output
-
-
-# Make the contract discoverable whether an optimizer examines the callable
-# class or its call method.
-OptimalCudfTokenizer.__call__.__ray_data_preserves_partitioning__ = ("User",)
 
 
 _SEQUENCE_SCATTER_KERNEL = None
@@ -487,13 +480,7 @@ def build_sequences_partition_gpu(
     sequence_length: int = SEQUENCE_LENGTH,
     chunk_size: int = SEQUENCE_CHUNK_SIZE,
 ):
-    """Apply ``build_sequences_gpu`` to a sorted partition in one GPU call.
-
-    Ray supplies immutable group boundaries through the experimental partition
-    execution protocol. Stock Ray ignores this callable and continues to invoke
-    ``build_sequences_gpu`` once per group, so both versions run the same public
-    application source and arguments.
-    """
+    """Apply ``build_sequences_gpu`` to a sorted partition in one GPU call."""
     import cudf
     import cupy as cp
     import pylibcudf as plc
@@ -596,15 +583,6 @@ def build_sequences_partition_gpu(
         ),
     )
     return {"input_ids": cp.asnumpy(output)}
-
-
-build_sequences_gpu.__ray_data_map_groups_partition_protocol__ = {
-    "version": 1,
-    "batch_format": "cudf",
-    "side_effect_free": True,
-    "equivalent_to_per_group": True,
-}
-build_sequences_gpu.__ray_data_map_groups_partition__ = build_sequences_partition_gpu
 
 
 def build_sequences_reference(
