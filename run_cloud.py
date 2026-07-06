@@ -23,7 +23,7 @@ import run_pair
 
 ROOT = Path(__file__).resolve().parent
 REMOTE_ROOT = "/home/ray/benchmark"
-REMOTE_RESULTS = "/home/ray/benchmark-results"
+REMOTE_RESULTS = f"{REMOTE_ROOT}/results"
 COHORTS = (
     ("stock-first", ("stock", "candidate")),
     ("candidate-first", ("candidate", "stock")),

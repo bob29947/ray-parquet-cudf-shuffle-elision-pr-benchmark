@@ -340,6 +340,9 @@ class BenchmarkTest(unittest.TestCase):
                 run_cloud._reject_overlay_wheel(wheel)
 
     def test_cloud_mount_contains_only_runtime_files(self):
+        self.assertTrue(
+            run_cloud.REMOTE_RESULTS.startswith(run_cloud.REMOTE_ROOT + "/")
+        )
         with tempfile.TemporaryDirectory() as directory:
             destination = run_cloud._stage_benchmark_source(Path(directory) / "mount")
             files = sorted(
