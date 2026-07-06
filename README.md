@@ -69,7 +69,8 @@ python run_cloud.py \
   --candidate-commit CANDIDATE_GIT_SHA \
   --input s3://bobbwang-tfm-gpu-e2e/ray-parquet-metadata-optimizer-benchmark/input/steady-v3-x2-single/train.parquet \
   --output-root s3://bobbwang-tfm-gpu-e2e/ray-parquet-metadata-optimizer-benchmark/output/shuffle-elision-final \
-  --run-id final-pr
+  --run-id final-pr \
+  --candidate-batch-size 2097152
 ```
 
 The runner creates four clusters sequentially. It executes all stock trials
@@ -80,9 +81,11 @@ read, one cold run, and three warm runs. It waits for exactly four live nodes,
 and the run-specific S3 output prefix is deleted after its digest is recorded.
 The cluster uses the exact shared pins in
 `environment/cloud-py311.requirements.txt`; both arms use the same file.
-Cloud defaults both arms to 1,048,576-row batches. If stock fails there too,
-`--stock-batch-size` can select its safe value without slowing the candidate;
-both values are recorded in the results and cloud manifest.
+The L4 run keeps stock at 1,048,576 rows and uses the faster 2,097,152-row
+candidate batch. The candidate's 1,048,576-row cold run was correct but reached
+only 4.82x, while the larger batch reduced local candidate time without changing
+the digest. Both values are recorded in the results and cloud manifest. If stock
+fails, `--stock-batch-size` can independently select its safe value.
 
 `run_pair.py` requires identical semantic settings and source hashes, an exact
 logical digest match, a stock hash shuffle, and exactly one candidate
