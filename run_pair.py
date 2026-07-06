@@ -4,15 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Iterator, Mapping, Sequence
 
 
 VERSIONS = ("stock", "candidate")
@@ -425,6 +427,19 @@ def _output_path(root: str, label: str) -> str:
     return str((Path(root).expanduser().resolve() / label))
 
 
+@contextlib.contextmanager
+def _short_ray_temp(target: Path) -> Iterator[Path]:
+    """Expose a /raid-backed runtime through a Unix-socket-safe path."""
+    target.mkdir(parents=True, exist_ok=True)
+    parent = Path(tempfile.mkdtemp(prefix="ray-benchmark-"))
+    link = parent / "r"
+    link.symlink_to(target.resolve(), target_is_directory=True)
+    try:
+        yield link
+    finally:
+        shutil.rmtree(parent, ignore_errors=True)
+
+
 def _run_one(
     *,
     python: Path,
@@ -475,18 +490,20 @@ def _run_one(
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = args.gpu_devices
     result_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("w") as log:
-        process_started = time.perf_counter()
-        completed = subprocess.run(
-            command,
-            cwd=Path(__file__).parent,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
-        process_end_to_end_s = time.perf_counter() - process_started
+    with _short_ray_temp(runtime) as short_runtime:
+        command[command.index("--ray-temp-dir") + 1] = str(short_runtime)
+        with log_path.open("w") as log:
+            process_started = time.perf_counter()
+            completed = subprocess.run(
+                command,
+                cwd=Path(__file__).parent,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+            )
+            process_end_to_end_s = time.perf_counter() - process_started
     shutil.rmtree(runtime, ignore_errors=True)
     if not output.startswith("s3://"):
         shutil.rmtree(output, ignore_errors=True)

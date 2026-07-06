@@ -207,6 +207,16 @@ class BenchmarkTest(unittest.TestCase):
             )
             self.assertEqual(sorted(path.name for path in root.iterdir()), ["current"])
 
+    def test_short_ray_temp_uses_and_removes_a_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / ("long-runtime-path-" * 5)
+            with run_pair._short_ray_temp(target) as link:
+                parent = link.parent
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(link.resolve(), target.resolve())
+                self.assertLess(len(str(link / "session" / "sockets" / "raylet")), 107)
+            self.assertFalse(parent.exists())
+
     def test_local_acceptance_gates_pass_and_fail(self):
         passing = {
             "pipeline": {
