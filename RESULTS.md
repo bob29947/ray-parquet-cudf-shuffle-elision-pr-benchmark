@@ -2,16 +2,20 @@
 
 ## Executive summary
 
-On 2026-07-06 UTC, the proof-of-concept Ray implementation reduced the measured
-end-to-end Ray Data pipeline from **111.852 s to 19.305 s on the cold run
-(5.794x)** and from a **105.687 s stock warm median to a 15.387 s candidate
-warm median (6.869x)**.
+On 2026-07-06 and 2026-07-07 UTC, the proof-of-concept Ray implementation
+reduced the measured end-to-end Ray Data pipeline from **111.852 s to 19.305 s
+on the 2x cold run (5.794x)** and from a **105.687 s stock warm median to a
+15.387 s candidate warm median (6.869x)**. A cold 2x/3x/4x scaling study then
+measured a **10.313x primary marginal speedup** from 3x to 4x: one additional
+191,957,576-row dataset copy cost stock Ray 49.814 s and candidate Ray 4.830 s.
 
-The comparison used one stock-first cohort. Stock Ray and candidate Ray each
-ran on a separate fresh four-node AWS cluster. Every one of the eight trials
-produced the same canonical output digest. Stock executed its ordinary hash
-shuffle; candidate executed exactly one `ParquetCudfShuffleElision` operator
-and no exchange.
+The headline 2x comparison used one stock-first cohort. Stock Ray and candidate
+Ray each ran on a separate fresh four-node AWS cluster. Every one of its eight
+trials produced the same canonical output digest. The 3x and 4x extensions each
+used one additional cold-only stock-first pair on fresh clusters and reproduced
+identical outputs between arms. Stock executed its ordinary hash shuffle;
+candidate executed exactly one `ParquetCudfShuffleElision` operator and no
+exchange.
 
 These numbers demonstrate the value of the narrow proof of concept on this
 workload. They are not a claim that every Parquet `map_groups` workload will
@@ -42,6 +46,58 @@ cluster creation, `ray.init()`, the post-run digest scan, result serialization,
 and cluster teardown. "Cold" means the first complete timed pipeline on a fresh
 cluster; it does not mean a rigorously empty data cache because the mandatory
 KvikIO preflight reads row group zero on every node first.
+
+## Cold steady-state scaling
+
+The marginal slope asks how much additional timed pipeline work one additional
+dataset copy costs. With
+
+```text
+T(N) = F + N/R
+R_marginal = (N2 - N1) / (T2 - T1)
+```
+
+the fixed startup term `F` cancels. One copy contains 191,957,576 input rows
+and produces 614,874 output rows. Only the first complete pipeline on each
+fresh cluster was used:
+
+| Scale | Input rows | Partitions | Stock cold | Candidate cold | Total speedup |
+|---:|---:|---:|---:|---:|---:|
+| 2x | 383,915,152 | 8 | 111.852 s | 19.305 s | 5.794x |
+| 3x | 575,872,728 | 12 | 146.916 s | 23.159 s | 6.344x |
+| 4x | 767,830,304 | 16 | 196.731 s | 27.989 s | 7.029x |
+
+The predeclared primary interval is 3x to 4x, the two newly collected scale
+points. Stock took an additional 49.814395 s, while candidate took an
+additional 4.830236 s. This is 3.853 million input rows/s for stock and 39.741
+million input rows/s for candidate, or a **10.313x marginal speedup**.
+
+The other finite-difference intervals are consistent with the primary result:
+
+| Interval | Stock seconds/copy | Candidate seconds/copy | Stock M input rows/s | Candidate M input rows/s | Marginal speedup |
+|---|---:|---:|---:|---:|---:|
+| 2x -> 3x | 35.064 | 3.854 | 5.474 | 49.812 | 9.099x |
+| **3x -> 4x (primary)** | **49.814** | **4.830** | **3.853** | **39.741** | **10.313x** |
+| 2x -> 4x | 42.439 | 4.342 | 4.523 | 44.210 | 9.774x |
+
+Stock retained a 1,048,576-row tokenizer batch at all three scales; the known
+read failure did not occur, so the 524,288-row fallback was never used.
+Candidate retained its tuned 2,097,152-row batch. Apart from the documented
+batch-size difference, the arms used matching workload, dependency, input,
+cluster, and writer configuration at each scale. Partition count scaled with
+copies so each partition represented the same input-row target.
+
+At every scale, stock and candidate matched exactly on output row count, shape,
+type, and sorted-row digest. The 3x digest was
+`c4ac664b28df13f2501546d3b5d139ef3770d010564a19fc838278252957ee73`;
+the 4x digest matched the predeclared canonical value
+`e1402b1567e7f24219c020125397c6b2f3f51323c3e364ebbd3dac2285e18315`.
+Every stock scale point contained its expected hash exchange, while every
+candidate point contained one optimizer operator and no exchange.
+
+There is one cold observation per arm per scale. These values are direct
+finite-difference measurements, not a statistical-confidence claim or a fitted
+asymptotic throughput model.
 
 ## What was compared
 
@@ -228,24 +284,29 @@ plan rather than candidate Ray silently using the stock plan.
 
 ## Validation performed by the runner
 
-[`run_pair.py`](run_pair.py) and [`run_cloud.py`](run_cloud.py) reject the run
-unless all of the following hold:
+[`run_pair.py`](run_pair.py) and [`run_cloud.py`](run_cloud.py) reject the
+standard or cold-scaling run unless all applicable conditions hold:
 
-- exactly four trials per arm: one cold followed by three warm;
+- standard mode has exactly four trials per arm (one cold and three warm), and
+  cold-only mode has exactly one cold trial per arm;
 - the stock arm completed before the candidate arm began;
 - both arms used fresh clusters and successful four-node KvikIO preflights;
 - installed Ray commits and full-wheel hashes match the requested values;
 - `pipeline.py`, `workload.py`, dependencies, and input identities match;
 - recorded semantic configurations match except for batch size;
-- every logical digest equals the canonical digest;
+- every logical digest matches between arms, with an optional predeclared
+  canonical digest and mandatory scaled output contract;
 - stock contains an exchange and no optimizer operator;
 - candidate contains exactly one optimizer operator and no exchange; and
-- cold and warm-median speedups are each at least 5x.
+- standard-mode cold and warm-median speedups are each at least 5x.
 
-The final comparison passed all gates. The benchmark implementation itself has
-19 dependency-light unit tests covering capability detection, output and plan
-checks, semantic drift, ordering, thresholds, timing boundaries, wheel
-provenance, cluster pins, and atomic artifact retention.
+All retained comparisons passed their applicable gates. The benchmark
+implementation itself has 30 dependency-light unit tests covering capability
+detection, output and plan checks, semantic drift, ordering, thresholds,
+timing boundaries, wheel provenance, cluster pins, cold-only validation,
+fresh-cluster fallback orchestration, late-instance teardown, cleanup-gated
+publication, durable failure evidence, slope comparability, and atomic artifact
+retention.
 
 ## Provenance and retained evidence
 
@@ -271,11 +332,28 @@ artifacts/current/
   preflight/stock-first-candidate.json
 ```
 
+The cold scaling run IDs are `pr-steady-x3-20260707` and
+`pr-steady-x4-20260706a`. Their validated pairs are retained under
+`artifacts/steady-state-x3/` and `artifacts/steady-state-x4/`. The aggregate
+report, summary, provenance manifest, and compact evidence snapshot are under:
+
+```text
+artifacts/steady-state/
+  manifest.json
+  summary.json
+  REPORT.md
+  evidence/x2/
+  evidence/x3/
+  evidence/x4/
+```
+
 Artifacts are intentionally gitignored, so this document carries the durable
-review summary. Validated pair results are staged and atomically promoted; the
-cloud runner then adds the two preflight records and cloud manifest. Failed and
-superseded staging directories are removed. The temporary S3 output prefix was
-deleted after validation, and the benchmark EC2 clusters were terminated.
+review summary. Pair validation, preflight records, attempt logs, and the cloud
+manifest remain staged until the run-specific S3 prefix is verified empty;
+only then is the complete evidence atomically promoted. Failed runs retain
+selected evidence under a run-specific `-failed-` root before temporary staging
+is removed. The temporary S3 output prefixes for these successful runs were
+deleted, and the benchmark EC2 clusters were terminated.
 
 ## Reproduction
 
@@ -294,20 +372,28 @@ python run_cloud.py \
   --candidate-batch-size 2097152
 ```
 
-The cloud runner launches and tears down both clusters sequentially and deletes
-the run-specific S3 prefix in `finally`. Validated arm results are staged and
-atomically promoted into `artifacts/current`; the cloud runner then adds the
-preflight records and cloud manifest.
+The cloud runner launches and tears down both clusters sequentially, validates
+the pair in staging, verifies the run-specific S3 prefix is empty, adds the
+preflight, attempt, plan, and cloud-manifest evidence, and only then atomically
+promotes the completed artifact. Failure paths retain diagnostic evidence and
+retry output cleanup before removing temporary staging.
+
+The cold-only 3x/4x commands, stock fallback rule, plan-only audit, and slope
+aggregation command are documented in [README.md](README.md#cold-steady-state-scaling).
 
 ## Limitations
 
 - This is one workload, one dataset layout, one cluster shape, and one GPU type.
-- Cold has one observation per arm; warm has three observations per arm. No
-  statistical-significance claim is made.
+- Cold has one observation per arm at each scale; warm has three observations
+  per arm only at 2x. No statistical-significance claim is made.
 - The final evidence contains one stock-first cohort, not a reversed-order
   cohort. Fresh clusters isolate arms, but the run does not eliminate every
   time-of-day or ordering effect.
-- Batch size differs between arms as documented above.
+- Batch size differs between arms as documented above, although each arm's
+  batch is fixed across the three scale points.
+- Each scale is a separate single-Parquet-object input, and partition count
+  grows from 8 to 12 to 16. The slope is therefore an empirical finite
+  difference for this scaling policy, not proof of an asymptotic rate.
 - The digest proves output equivalence for this workload; it is not a general
   proof for arbitrary user-defined functions.
 - The candidate currently supports a deliberately narrow, explicit Parquet V1
@@ -317,16 +403,18 @@ preflight records and cloud manifest.
   post-run validation.
 - The container is recorded by a mutable image tag rather than an immutable
   image digest.
-- Rendered cluster YAML files were removed with cloud staging; their SHA-256
-  values remain in the retained manifest.
+- The original 2x rendered cluster YAML files were removed with cloud staging,
+  so only their SHA-256 values remain in its manifest. The 3x and 4x roots
+  retain both each attempt's rendered YAML and the matching manifest hash.
 
 ## Conclusion
 
 For the declared pipeline, the proof of concept preserved the complete output
 while removing the global hash exchange. On fresh four-L4 clusters, it achieved
-a 5.794x cold speedup and a 6.869x warm-median speedup. The result is large
-enough to justify continued work on a general, maintainable Ray-native version,
-while the limitations above define the additional evaluation needed before
-making a broader performance claim.
+a 5.794x 2x cold speedup, a 6.869x 2x warm-median speedup, and a 10.313x primary
+3x-to-4x marginal speedup. The result is large enough to justify continued work
+on a general, maintainable Ray-native version, while the limitations above
+define the additional evaluation needed before making a broader performance
+claim.
 
 See [DESIGN.md](DESIGN.md) for the implementation and fallback design.

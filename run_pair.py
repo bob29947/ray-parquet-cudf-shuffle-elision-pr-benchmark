@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -61,6 +62,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     compare.add_argument(
         "--candidate-result", type=Path, action="append", required=True
     )
+    compare.add_argument(
+        "--cold-only",
+        action="store_true",
+        help="validate one fresh cold result per arm without a speed threshold",
+    )
+    compare.add_argument("--expected-output-rows", type=int)
+    compare.add_argument("--expected-output-sha256")
     args = parser.parse_args(argv)
     if args.command == "run":
         if args.repetitions < 1:
@@ -74,10 +82,35 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             != args.cluster_gpus
         ):
             parser.error("--gpu-devices count must equal --cluster-gpus")
-    elif len(args.stock_result) != len(args.candidate_result):
-        parser.error(
-            "cloud comparison requires equal stock and candidate result counts"
-        )
+    else:
+        if len(args.stock_result) != len(args.candidate_result):
+            parser.error(
+                "cloud comparison requires equal stock and candidate result counts"
+            )
+        if args.cold_only:
+            if args.expected_output_rows is None or args.expected_output_rows < 1:
+                parser.error(
+                    "--cold-only requires positive --expected-output-rows"
+                )
+        else:
+            if args.expected_output_rows is None:
+                args.expected_output_rows = EXPECTED_OUTPUT_ROWS
+            elif (
+                args.expected_output_rows != EXPECTED_OUTPUT_ROWS
+                and args.expected_output_sha256 is None
+            ):
+                parser.error(
+                    "scaled non-cold comparison requires --expected-output-sha256"
+                )
+            if args.expected_output_sha256 is None:
+                args.expected_output_sha256 = EXPECTED_OUTPUT_SHA256
+        if args.expected_output_sha256 is not None and (
+            not isinstance(args.expected_output_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", args.expected_output_sha256)
+        ):
+            parser.error(
+                "--expected-output-sha256 must be a lowercase SHA-256 digest"
+            )
     return args
 
 
@@ -110,6 +143,9 @@ def _timing_comparison(
 
 def validate_and_summarize(
     results: Mapping[str, Sequence[Mapping[str, object]]],
+    *,
+    expected_output_rows: int = EXPECTED_OUTPUT_ROWS,
+    expected_output_sha256: str | None = EXPECTED_OUTPUT_SHA256,
 ) -> dict[str, object]:
     """Enforce fairness, output equality, and the expected physical plans."""
     if set(results) != set(VERSIONS) or any(not results[name] for name in VERSIONS):
@@ -154,11 +190,25 @@ def validate_and_summarize(
     if len(digests) != 1:
         raise AssertionError("stock and candidate outputs differ")
     digest = flattened[0]["logical_digest"]
-    if int(digest["rows"]) != EXPECTED_OUTPUT_ROWS:
+    expected_digest_contract = {
+        "algorithm": "sha256-sorted-row-sha256-v1",
+        "dtype": "uint16",
+        "shape": [4096],
+    }
+    for field, expected in expected_digest_contract.items():
+        if digest.get(field) != expected:
+            raise AssertionError(
+                f"logical digest {field} must be {expected!r}, got "
+                f"{digest.get(field)!r}"
+            )
+    if int(digest["rows"]) != expected_output_rows:
         raise AssertionError(
-            f"expected {EXPECTED_OUTPUT_ROWS} output rows, got {digest['rows']}"
+            f"expected {expected_output_rows} output rows, got {digest['rows']}"
         )
-    if digest.get("sha256") != EXPECTED_OUTPUT_SHA256:
+    if (
+        expected_output_sha256 is not None
+        and digest.get("sha256") != expected_output_sha256
+    ):
         raise AssertionError("output does not match the canonical logical digest")
 
     for result in results["stock"]:
@@ -266,6 +316,11 @@ def validate_and_summarize(
         "validated": True,
         "runs_per_arm": len(results["stock"]),
         "logical_digest": digest,
+        "output_validation": {
+            "expected_rows": expected_output_rows,
+            "expected_sha256": expected_output_sha256,
+            "expected_sha256_enforced": expected_output_sha256 is not None,
+        },
         "semantic_configurations": arm_configurations,
         "pipeline": pipeline_timing,
         "phases": timing_by_phase,
@@ -313,15 +368,21 @@ def assert_cloud_acceptance(summary: Mapping[str, object]) -> None:
 
 def _validate_cloud_layout(
     results: Mapping[str, Sequence[Mapping[str, object]]],
+    *,
+    cold_only: bool = False,
 ) -> None:
     """Prove the fresh-cluster cohort, its order, and wheel provenance."""
     expected_cohorts = {"stock-first"}
     labels = [str(result.get("label")) for name in VERSIONS for result in results[name]]
     if len(labels) != len(set(labels)) or "None" in labels:
         raise AssertionError("cloud result labels must be present and unique")
+    expected_phases = ["cold"] if cold_only else ["cold", "warm", "warm", "warm"]
+    expected_trials = list(range(len(expected_phases)))
     for name in VERSIONS:
-        if len(results[name]) != 4:
-            raise AssertionError(f"{name} must contain exactly four cloud results")
+        if len(results[name]) != len(expected_phases):
+            raise AssertionError(
+                f"{name} must contain exactly {len(expected_phases)} cloud results"
+            )
         for result in results[name]:
             missing = {
                 dependency
@@ -353,16 +414,13 @@ def _validate_cloud_layout(
             )
             if [
                 int(result.get("trial_index", -1)) for result in cohort_results
-            ] != list(range(4)):
-                raise AssertionError(f"{name}/{cohort} must contain trials 0 through 3")
-            if [result.get("phase") for result in cohort_results] != [
-                "cold",
-                "warm",
-                "warm",
-                "warm",
-            ]:
+            ] != expected_trials:
                 raise AssertionError(
-                    f"{name}/{cohort} must contain one cold then three warm runs"
+                    f"{name}/{cohort} must contain trials {expected_trials}"
+                )
+            if [result.get("phase") for result in cohort_results] != expected_phases:
+                raise AssertionError(
+                    f"{name}/{cohort} must contain phases {expected_phases}"
                 )
             previous_completed = None
             for result in cohort_results:
@@ -607,9 +665,18 @@ def _compare_cloud(args: argparse.Namespace, stage: Path) -> dict[str, object]:
             copied = destination / f"{ordinal:02d}.json"
             shutil.copy2(path, copied)
             results[version].append(_load(copied))
-    _validate_cloud_layout(results)
-    summary = validate_and_summarize(results)
-    assert_cloud_acceptance(summary)
+    _validate_cloud_layout(results, cold_only=args.cold_only)
+    summary = validate_and_summarize(
+        results,
+        expected_output_rows=args.expected_output_rows,
+        expected_output_sha256=args.expected_output_sha256,
+    )
+    if not args.cold_only:
+        assert_cloud_acceptance(summary)
+    summary["cloud_validation_mode"] = (
+        "cold-only" if args.cold_only else "cold-warm"
+    )
+    summary["performance_gate_enforced"] = not args.cold_only
     return summary
 
 

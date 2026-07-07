@@ -5,12 +5,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 import pipeline
 import run_cloud
 import run_pair
+import summarize_slope
 import workload
 
 
@@ -43,8 +45,11 @@ def _result(version: str, elapsed: float) -> dict[str, object]:
         "dependencies": {"numpy": "same"},
         "input_identity": [{"path": "input.parquet", "bytes": 10}],
         "logical_digest": {
+            "algorithm": "sha256-sorted-row-sha256-v1",
+            "dtype": "uint16",
             "rows": run_pair.EXPECTED_OUTPUT_ROWS,
             "sha256": run_pair.EXPECTED_OUTPUT_SHA256,
+            "shape": [4096],
         },
         "optimizer_api_supported": candidate,
         "phase": "fresh",
@@ -98,6 +103,11 @@ def _cloud_results() -> dict[str, list[dict[str, object]]]:
                 clock += 1_000
                 results[version].append(result)
     return results
+
+
+def _cold_cloud_results() -> dict[str, list[dict[str, object]]]:
+    results = _cloud_results()
+    return {name: [values[0]] for name, values in results.items()}
 
 
 class BenchmarkTest(unittest.TestCase):
@@ -318,6 +328,432 @@ class BenchmarkTest(unittest.TestCase):
             summary["cohort_phases"]["stock-first"]["warm"]["speedup"], 10.0
         )
         run_pair.assert_cloud_acceptance(summary)
+
+    def test_cold_cloud_layout_and_dynamic_output_contract(self):
+        results = _cold_cloud_results()
+        for values in results.values():
+            values[0]["logical_digest"] = {
+                "algorithm": "sha256-sorted-row-sha256-v1",
+                "dtype": "uint16",
+                "rows": 1_844_622,
+                "sha256": "a" * 64,
+                "shape": [4096],
+            }
+        run_pair._validate_cloud_layout(results, cold_only=True)
+        summary = run_pair.validate_and_summarize(
+            results,
+            expected_output_rows=1_844_622,
+            expected_output_sha256=None,
+        )
+        self.assertFalse(summary["output_validation"]["expected_sha256_enforced"])
+        with self.assertRaisesRegex(AssertionError, "canonical logical digest"):
+            run_pair.validate_and_summarize(
+                results,
+                expected_output_rows=1_844_622,
+                expected_output_sha256="b" * 64,
+            )
+        results["candidate"][0]["phase"] = "warm"
+        with self.assertRaisesRegex(AssertionError, "phases"):
+            run_pair._validate_cloud_layout(results, cold_only=True)
+
+    def test_cold_compare_parser_requires_scaled_row_contract(self):
+        with self.assertRaises(SystemExit):
+            run_pair.parse_args(
+                [
+                    "compare",
+                    "--cold-only",
+                    "--stock-result",
+                    "stock.json",
+                    "--candidate-result",
+                    "candidate.json",
+                ]
+            )
+        args = run_pair.parse_args(
+            [
+                "compare",
+                "--cold-only",
+                "--expected-output-rows",
+                "1844622",
+                "--stock-result",
+                "stock.json",
+                "--candidate-result",
+                "candidate.json",
+            ]
+        )
+        self.assertTrue(args.cold_only)
+        self.assertIsNone(args.expected_output_sha256)
+
+    def test_cloud_command_forwards_partitions_and_matches_only_known_error(self):
+        command = run_cloud._pipeline_command(
+            input_uri="s3://bucket/input",
+            output_uri="s3://bucket/output",
+            result_path="/tmp/result.json",
+            label="cold",
+            phase="cold",
+            cohort="stock-first",
+            trial=0,
+            commit="a" * 40,
+            wheel_sha256="b" * 64,
+            batch_size=1_048_576,
+            num_partitions=12,
+        )
+        self.assertIn("--num-partitions 12", command)
+        known = " ".join(
+            (
+                "MapBatches(OptimalCudfTokenizer)",
+                "cudf.DataFrame.from_arrow",
+                "cudaErrorInvalidValue",
+            )
+        )
+        self.assertTrue(run_cloud._is_stock_cuda_read_error(known))
+        self.assertFalse(run_cloud._is_stock_cuda_read_error("cudaErrorInvalidValue"))
+        with self.assertRaisesRegex(ValueError, "unsafe cluster name"):
+            run_cloud._terminate_cluster_backstop("unrelated-cluster")
+
+    def test_cloud_command_retains_partial_log_when_interrupted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "command.log"
+
+            def interrupt(_argv, **kwargs):
+                kwargs["stdout"].write("partial cloud command output\n")
+                kwargs["stdout"].flush()
+                raise KeyboardInterrupt
+
+            with mock.patch.object(
+                run_cloud.subprocess, "run", side_effect=interrupt
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_cloud._run(
+                        ["cloud-command"], log_path=log_path, timeout_seconds=1
+                    )
+            self.assertEqual(
+                log_path.read_text(), "partial cloud command output\n"
+            )
+
+    def test_teardown_backstop_reaps_instances_that_appear_late(self):
+        def response(*instance_ids):
+            if not instance_ids:
+                return {"Reservations": []}
+            return {
+                "Reservations": [
+                    {
+                        "Instances": [
+                            {"InstanceId": instance_id}
+                            for instance_id in instance_ids
+                        ]
+                    }
+                ]
+            }
+
+        client = mock.Mock()
+        client.describe_instances.side_effect = [
+            response("i-initial"),
+            response(),
+            response("i-late"),
+            response(),
+            response(),
+            response(),
+        ]
+        evidence = run_cloud._terminate_cluster_backstop(
+            "ray-elision-unit-late-instance",
+            timeout_seconds=60,
+            poll_interval_seconds=1,
+            stable_empty_observations=3,
+            _client=client,
+            _sleep=lambda _: None,
+            _monotonic=lambda: 0.0,
+        )
+        self.assertEqual(
+            client.terminate_instances.call_args_list,
+            [
+                mock.call(InstanceIds=["i-initial"]),
+                mock.call(InstanceIds=["i-late"]),
+            ],
+        )
+        self.assertEqual(
+            evidence["terminated_instance_ids"], ["i-initial", "i-late"]
+        )
+        self.assertEqual(evidence["stable_empty_observations"], 3)
+
+    def test_launch_arm_marks_teardown_failure_as_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "cluster.yaml"
+            config.write_text("cluster")
+            attempt_root = root / "attempt"
+
+            def fake_run(command, **_kwargs):
+                words = [str(item) for item in command]
+                if "rsync-down" in words:
+                    destination = Path(words[-1])
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    if words[-2].endswith("preflight.json"):
+                        destination.write_text(
+                            json.dumps(
+                                {
+                                    "status": "success",
+                                    "nodes": [{"node": index} for index in range(4)],
+                                }
+                            )
+                        )
+                    else:
+                        destination.write_text("{}")
+                return mock.Mock(returncode=0, stdout="")
+
+            with (
+                mock.patch.object(run_cloud, "_run", side_effect=fake_run),
+                mock.patch.object(
+                    run_cloud,
+                    "_terminate_cluster_backstop",
+                    side_effect=RuntimeError("termination waiter failed"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "could not prove teardown"):
+                    run_cloud._launch_arm(
+                        ray_cli=Path("ray"),
+                        config=config,
+                        cluster_name="ray-elision-unit-teardown",
+                        cohort="stock-first",
+                        arm="stock",
+                        arm_ordinal=0,
+                        attempt_index=0,
+                        input_uri="s3://bucket/input.parquet",
+                        output_root="s3://bucket/output/run",
+                        commit="s" * 40,
+                        wheel_sha256="1" * 64,
+                        batch_size=1_048_576,
+                        num_partitions=12,
+                        cold_only=True,
+                        attempt_root=attempt_root,
+                    )
+            attempt = json.loads((attempt_root / "attempt.json").read_text())
+            self.assertEqual(attempt["status"], "failed")
+            self.assertIn("could not prove teardown", attempt["teardown_error"])
+            self.assertNotEqual(attempt.get("status"), "success")
+
+    def test_cloud_publication_requires_verified_output_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pair_root = root / "validated-pair"
+            pair_root.mkdir()
+            (pair_root / "summary.json").write_text("{}")
+            destination = root / "destination"
+            destination.mkdir()
+            (destination / "old.json").write_text("{}")
+            plan = root / "plan.json"
+            plan.write_text("{}")
+            attempts = root / "attempts"
+            attempts.mkdir()
+            preflight = root / "preflight.json"
+            preflight.write_text("{}")
+            with (
+                mock.patch.object(
+                    run_cloud,
+                    "_delete_s3_prefix",
+                    side_effect=RuntimeError("cleanup failed"),
+                ),
+                mock.patch.object(run_pair, "_promote") as promote,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                    run_cloud._publish_validated_cloud_evidence(
+                        pair_root,
+                        destination,
+                        run_output="s3://bucket/output/run",
+                        cloud_manifest={"run_id": "unit"},
+                        plan_path=plan,
+                        attempts_path=attempts,
+                        preflights=[("stock-first", "stock", preflight)],
+                    )
+            promote.assert_not_called()
+            self.assertTrue((destination / "old.json").exists())
+            self.assertFalse((pair_root / "cloud-manifest.json").exists())
+
+    def test_candidate_only_failure_summary_uses_durable_relative_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / "stage"
+            result_path = stage / "attempts" / "candidate-a0" / "0.json"
+            result_path.parent.mkdir(parents=True)
+            result = _result("candidate", 10.0)
+            result["runtime"] = {"ray_commit": "c" * 40}
+            result_path.write_text(json.dumps(result))
+            relative_result = result_path.relative_to(stage).as_posix()
+            partial = run_cloud._candidate_partial_summary(
+                result_path,
+                expected_rows=run_pair.EXPECTED_OUTPUT_ROWS,
+                expected_sha256=run_pair.EXPECTED_OUTPUT_SHA256,
+                result_reference=relative_result,
+            )
+            (stage / "partial-summary.json").write_text(json.dumps(partial))
+            failure_root = run_cloud._preserve_failed_run(
+                stage, root / "artifacts", "unit"
+            )
+            retained = json.loads((failure_root / "partial-summary.json").read_text())
+            self.assertEqual(retained["result"], relative_result)
+            self.assertTrue((failure_root / retained["result"]).exists())
+
+    def test_cloud_runner_retries_known_stock_failure_on_fresh_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stock_wheel = root / "stock-cp311.whl"
+            candidate_wheel = root / "candidate-cp311.whl"
+            stock_wheel.write_bytes(b"stock")
+            candidate_wheel.write_bytes(b"candidate")
+            cluster_template = Path(run_cloud.ROOT) / "cluster.yaml"
+            launched = []
+
+            def fake_stage(destination):
+                destination.mkdir(parents=True)
+                return destination
+
+            def fake_launch(**kwargs):
+                launched.append(
+                    (
+                        kwargs["arm"],
+                        kwargs["attempt_index"],
+                        kwargs["batch_size"],
+                        kwargs["cluster_name"],
+                    )
+                )
+                if kwargs["arm"] == "stock" and kwargs["attempt_index"] == 0:
+                    output = " ".join(
+                        (
+                            "MapBatches(OptimalCudfTokenizer)",
+                            "cudf.DataFrame.from_arrow",
+                            "cudaErrorInvalidValue",
+                        )
+                    )
+                    raise run_cloud.PipelineExecutionError(
+                        1, root / "stock-primary.log", output
+                    )
+                result = root / f"{kwargs['arm']}-{kwargs['attempt_index']}.json"
+                preflight = root / f"{kwargs['arm']}-{kwargs['attempt_index']}-pre.json"
+                return [result], preflight
+
+            argv = [
+                "--stock-wheel",
+                str(stock_wheel),
+                "--candidate-wheel",
+                str(candidate_wheel),
+                "--stock-commit",
+                "s" * 40,
+                "--candidate-commit",
+                "c" * 40,
+                "--input",
+                "s3://bucket/input.parquet",
+                "--output-root",
+                "s3://bucket/output",
+                "--run-id",
+                "unit-fallback",
+                "--artifact-root",
+                str(root / "artifact"),
+                "--cluster-template",
+                str(cluster_template),
+                "--plan-path",
+                str(root / "plan.json"),
+                "--cold-only",
+                "--num-partitions",
+                "12",
+                "--expected-output-rows",
+                "1844622",
+                "--stock-batch-size",
+                "1048576",
+                "--stock-fallback-batch-size",
+                "524288",
+                "--candidate-batch-size",
+                "2097152",
+            ]
+            with (
+                mock.patch.object(run_cloud, "ROOT", root),
+                mock.patch.object(run_cloud, "_delete_s3_prefix"),
+                mock.patch.object(
+                    run_cloud, "_stage_benchmark_source", side_effect=fake_stage
+                ),
+                mock.patch.object(run_cloud, "_launch_arm", side_effect=fake_launch),
+                mock.patch.object(run_pair, "main", return_value=0),
+                mock.patch.object(
+                    run_cloud, "_publish_validated_cloud_evidence"
+                ) as publish,
+            ):
+                self.assertEqual(run_cloud.main(argv), 0)
+            self.assertEqual(
+                [(arm, attempt, batch) for arm, attempt, batch, _ in launched],
+                [
+                    ("stock", 0, 1_048_576),
+                    ("stock", 1, 524_288),
+                    ("candidate", 0, 2_097_152),
+                ],
+            )
+            self.assertEqual(len({cluster for *_, cluster in launched}), 3)
+            manifest = publish.call_args.kwargs["cloud_manifest"]
+            self.assertTrue(manifest["fallback"]["used"])
+            self.assertEqual(manifest["selected_batch_sizes"]["stock"], 524_288)
+
+    def test_cloud_plan_only_has_no_cloud_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stock = root / "stock-cp311.whl"
+            candidate = root / "candidate-cp311.whl"
+            stock.write_bytes(b"stock")
+            candidate.write_bytes(b"candidate")
+            plan = root / "plan.json"
+            argv = [
+                "--stock-wheel",
+                str(stock),
+                "--candidate-wheel",
+                str(candidate),
+                "--stock-commit",
+                "s" * 40,
+                "--candidate-commit",
+                "c" * 40,
+                "--input",
+                "s3://bucket/input/file.parquet",
+                "--output-root",
+                "s3://bucket/output/prefix",
+                "--run-id",
+                "unit-plan-only",
+                "--artifact-root",
+                str(root / "artifacts"),
+                "--cold-only",
+                "--num-partitions",
+                "12",
+                "--expected-output-rows",
+                "1844622",
+                "--stock-fallback-batch-size",
+                "524288",
+                "--plan-only",
+                "--plan-path",
+                str(plan),
+            ]
+            with mock.patch.object(run_cloud, "_delete_s3_prefix") as delete:
+                self.assertEqual(run_cloud.main(argv), 0)
+            delete.assert_not_called()
+            document = json.loads(plan.read_text())
+            self.assertEqual(document["num_partitions"], 12)
+            self.assertEqual(len(document["attempts"]), 3)
+            self.assertFalse(
+                (Path(run_cloud.ROOT) / ".cloud-run-unit-plan-only").exists()
+            )
+
+    def test_marginal_interval_and_batch_comparability(self):
+        lower = {
+            "copies": 3,
+            "batch_sizes": {"stock": 1_048_576, "candidate": 2_097_152},
+            "cold_pipeline_seconds": {"stock": 140.0, "candidate": 24.0},
+        }
+        upper = {
+            "copies": 4,
+            "batch_sizes": {"stock": 1_048_576, "candidate": 2_097_152},
+            "cold_pipeline_seconds": {"stock": 170.0, "candidate": 27.0},
+        }
+        interval = summarize_slope._interval(lower, upper)
+        self.assertTrue(interval["comparable"])
+        self.assertEqual(interval["delta_seconds"]["stock"], 30.0)
+        self.assertEqual(interval["marginal_speedup"], 10.0)
+        upper["batch_sizes"]["stock"] = 524_288
+        changed = summarize_slope._interval(lower, upper)
+        self.assertFalse(changed["comparable"])
+        self.assertIn("batch_size_changed", changed["reason"])
 
     def test_cluster_template_uses_one_explicit_cloud_requirements_file(self):
         cluster = Path("cluster.yaml").read_text()
