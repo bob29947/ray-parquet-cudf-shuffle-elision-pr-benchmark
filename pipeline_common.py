@@ -50,6 +50,8 @@ def parse_args(
     parser.add_argument("--trial-index", type=int, default=0)
     parser.add_argument("--expected-ray-commit")
     parser.add_argument("--ray-wheel-sha256")
+    parser.add_argument("--benchmark-commit", required=True)
+    parser.add_argument("--run-pair-sha256", required=True)
     parser.add_argument("--actors", type=int, default=4)
     parser.add_argument("--num-partitions", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=default_batch_size)
@@ -87,6 +89,14 @@ def parse_args(
         )
     ):
         parser.error("--ray-wheel-sha256 must be a lowercase SHA-256 digest")
+    if len(args.benchmark_commit) != 40 or any(
+        character not in "0123456789abcdef" for character in args.benchmark_commit
+    ):
+        parser.error("--benchmark-commit must be a 40-character Git SHA")
+    if len(args.run_pair_sha256) != 64 or any(
+        character not in "0123456789abcdef" for character in args.run_pair_sha256
+    ):
+        parser.error("--run-pair-sha256 must be a lowercase SHA-256 digest")
     return args
 
 
@@ -217,6 +227,11 @@ def parquet_digest(output: str) -> dict[str, object]:
     import pyarrow.dataset as pads
 
     dataset = pads.dataset(output, format="parquet")
+    if dataset.schema.names != ["input_ids"]:
+        raise ValueError(
+            "output schema must contain only input_ids, got "
+            f"{dataset.schema.names!r}"
+        )
     shape, dtype = _tensor_metadata(dataset.schema.field("input_ids"))
     expected_shape = (SEQUENCE_LENGTH,)
     expected_dtype = np.dtype("uint16")
@@ -339,6 +354,15 @@ def run_pipeline(
         1_048_576 if execution_api == "map_groups" else 2_097_152
     )
     args = parse_args(argv, default_batch_size=default_batch_size)
+    run_pair_sha256 = _sha256(Path(__file__).with_name("run_pair.py"))
+    if run_pair_sha256 != args.run_pair_sha256:
+        raise RuntimeError(
+            "run_pair.py hash differs from the clean benchmark provenance"
+        )
+    benchmark_provenance = {
+        "git_commit": args.benchmark_commit,
+        "run_pair_sha256": run_pair_sha256,
+    }
     import ray
     from ray.data.grouped_data import GroupedData
 
@@ -430,6 +454,7 @@ def run_pipeline(
                 name: _sha256(Path(__file__).with_name(name))
                 for name in PIPELINE_SOURCES
             },
+            "benchmark_provenance": benchmark_provenance,
         }
         _write_json(args.result, result)
     finally:

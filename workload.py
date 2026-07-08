@@ -481,10 +481,6 @@ def build_sequences_partition_gpu(
     chunk_size: int = SEQUENCE_CHUNK_SIZE,
 ):
     """Apply ``build_sequences_gpu`` to a sorted partition in one GPU call."""
-    import cudf
-    import cupy as cp
-    import pylibcudf as plc
-
     if sequence_length < 2:
         raise ValueError("sequence_length must be at least 2")
     if chunk_size < 1:
@@ -506,26 +502,23 @@ def build_sequences_partition_gpu(
         raise ValueError(
             "partition context group count does not match its boundaries"
         )
+    native_schema = str(batch["txn_order"].dtype) == "int64" and all(
+        str(batch[column].dtype) == "uint16" for column in TOKEN_COLUMNS
+    )
+    if not native_schema:
+        raise TypeError(
+            "build_sequences_partition_gpu requires tokenizer output with "
+            "txn_order=int64 and every token column=uint16; refusing to run "
+            "the optimized partition UDF on an incompatible schema"
+        )
     if num_groups == 0:
         return {"input_ids": np.zeros((0, sequence_length), dtype=np.uint16)}
     if len(batch) > np.iinfo(np.int32).max:
         raise ValueError("partition execution supports at most INT32_MAX input rows")
 
-    native_schema = str(batch["txn_order"].dtype) == "int64" and all(
-        str(batch[column].dtype) == "uint16" for column in TOKEN_COLUMNS
-    )
-    if not native_schema:
-        # This is outside the declared tokenizer schema. Preserve ordinary
-        # map_groups coercion and iterator behavior instead of changing values.
-        def iter_groups():
-            for start, end in zip(boundaries[:-1], boundaries[1:]):
-                yield build_sequences_gpu(
-                    batch.iloc[int(start) : int(end)],
-                    sequence_length=sequence_length,
-                    chunk_size=chunk_size,
-                )
-
-        return iter_groups()
+    import cudf
+    import cupy as cp
+    import pylibcudf as plc
 
     values, value_metadata = batch.loc[
         :, list(TOKEN_COLUMNS)

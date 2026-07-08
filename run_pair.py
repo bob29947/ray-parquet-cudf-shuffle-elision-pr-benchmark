@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -27,6 +28,47 @@ EXPECTED_OUTPUT_ROWS = 1_229_748
 EXPECTED_OUTPUT_SHA256 = (
     "cd440f692ed6e69f3980600a73afdb730b29ec67a8725bfbb484cc0b15edec85"
 )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _benchmark_provenance() -> dict[str, str]:
+    """Return one clean benchmark source identity for the complete run."""
+    root = Path(__file__).resolve().parent
+
+    def git(*args: str) -> str:
+        completed = subprocess.run(
+            ["git", *args],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        if completed.returncode:
+            raise RuntimeError(
+                f"benchmark Git inspection failed: {completed.stdout.strip()}"
+            )
+        return completed.stdout.strip()
+
+    status = git("status", "--porcelain=v1", "--untracked-files=normal")
+    if status:
+        raise RuntimeError(
+            "benchmark checkout must be clean before a measured run:\n" + status
+        )
+    commit = git("rev-parse", "HEAD")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise RuntimeError(f"benchmark Git commit is invalid: {commit!r}")
+    return {
+        "git_commit": commit,
+        "run_pair_sha256": _file_sha256(Path(__file__)),
+    }
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -70,6 +112,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     compare.add_argument("--expected-output-rows", type=int)
     compare.add_argument("--expected-output-sha256")
+    compare.add_argument("--benchmark-commit", required=True)
+    compare.add_argument("--run-pair-sha256", required=True)
     args = parser.parse_args(argv)
     if args.command == "run":
         if args.repetitions < 1:
@@ -101,6 +145,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ):
             parser.error("--gpu-devices count must equal --cluster-gpus")
     else:
+        if not re.fullmatch(r"[0-9a-f]{40}", args.benchmark_commit):
+            parser.error("--benchmark-commit must be a 40-character Git SHA")
+        if not re.fullmatch(r"[0-9a-f]{64}", args.run_pair_sha256):
+            parser.error("--run-pair-sha256 must be a lowercase SHA-256 digest")
         if len(args.stock_result) != len(args.candidate_result):
             parser.error(
                 "cloud comparison requires equal stock and candidate result counts"
@@ -164,6 +212,8 @@ def validate_and_summarize(
     *,
     expected_output_rows: int = EXPECTED_OUTPUT_ROWS,
     expected_output_sha256: str | None = EXPECTED_OUTPUT_SHA256,
+    expected_benchmark_commit: str | None = None,
+    expected_run_pair_sha256: str | None = None,
 ) -> dict[str, object]:
     """Enforce fairness, output equality, and the expected physical plans."""
     if set(results) != set(VERSIONS) or any(not results[name] for name in VERSIONS):
@@ -192,6 +242,35 @@ def validate_and_summarize(
     }
     if len(sources) != 1:
         raise AssertionError("stock and candidate did not run identical source files")
+    benchmark_provenances = {
+        json.dumps(result.get("benchmark_provenance"), sort_keys=True)
+        for result in flattened
+    }
+    if len(benchmark_provenances) != 1:
+        raise AssertionError("benchmark provenance differs across results")
+    benchmark_provenance = json.loads(next(iter(benchmark_provenances)))
+    if not isinstance(benchmark_provenance, dict):
+        raise AssertionError("results must record benchmark provenance")
+    benchmark_commit = benchmark_provenance.get("git_commit")
+    run_pair_sha256 = benchmark_provenance.get("run_pair_sha256")
+    if not isinstance(benchmark_commit, str) or not re.fullmatch(
+        r"[0-9a-f]{40}", benchmark_commit
+    ):
+        raise AssertionError("results must identify one benchmark Git commit")
+    if not isinstance(run_pair_sha256, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", run_pair_sha256
+    ):
+        raise AssertionError("results must identify one run_pair.py SHA-256")
+    if (
+        expected_benchmark_commit is not None
+        and benchmark_commit != expected_benchmark_commit
+    ):
+        raise AssertionError("result benchmark commit differs from the expected commit")
+    if (
+        expected_run_pair_sha256 is not None
+        and run_pair_sha256 != expected_run_pair_sha256
+    ):
+        raise AssertionError("result run_pair.py hash differs from the expected hash")
     dependencies = {
         json.dumps(result["dependencies"], sort_keys=True) for result in flattened
     }
@@ -415,6 +494,7 @@ def validate_and_summarize(
         "cohorts": timing_by_cohort,
         "cohort_phases": timing_by_cohort_phase,
         "provenance": provenance,
+        "benchmark_provenance": benchmark_provenance,
     }
     if process_timing is not None:
         summary["process_end_to_end"] = process_timing
@@ -713,6 +793,7 @@ def _run_one(
     stage: Path,
     preflight: Mapping[str, object],
     batch_size: int,
+    benchmark_provenance: Mapping[str, str],
 ) -> dict[str, object]:
     label = f"{ordinal:02d}-{version}"
     result_path = stage / version / f"{ordinal:02d}.json"
@@ -741,6 +822,10 @@ def _run_one(
         str(preflight["ray_commit"]),
         "--ray-wheel-sha256",
         str(preflight["ray_wheel_sha256"]),
+        "--benchmark-commit",
+        benchmark_provenance["git_commit"],
+        "--run-pair-sha256",
+        benchmark_provenance["run_pair_sha256"],
         "--actors",
         str(args.actors),
         "--num-partitions",
@@ -790,6 +875,10 @@ def _run_one(
             f"{version} pipeline failed with exit code {completed.returncode}\n{tail}"
         )
     result = _load(result_path)
+    if result.get("benchmark_provenance") != benchmark_provenance:
+        raise RuntimeError(
+            f"{version} result benchmark provenance drifted from the clean preflight"
+        )
     configured_python = str(python.expanduser().absolute())
     reported_python = str(
         Path(result.get("runtime", {}).get("python", "")).absolute()
@@ -843,6 +932,7 @@ def _promote(stage: Path, destination: Path) -> None:
 
 
 def _run_local(args: argparse.Namespace, stage: Path) -> dict[str, object]:
+    benchmark_provenance = _benchmark_provenance()
     preflights = _preflight_local(args)
     results: dict[str, list[dict[str, object]]] = {name: [] for name in VERSIONS}
     schedule = []
@@ -865,11 +955,16 @@ def _run_local(args: argparse.Namespace, stage: Path) -> dict[str, object]:
                     stage=stage,
                     preflight=preflights[version],
                     batch_size=batch_sizes[version],
+                    benchmark_provenance=benchmark_provenance,
                 )
             )
             ordinal += 1
     shutil.rmtree(stage / ".runtime", ignore_errors=True)
-    summary = validate_and_summarize(results)
+    summary = validate_and_summarize(
+        results,
+        expected_benchmark_commit=benchmark_provenance["git_commit"],
+        expected_run_pair_sha256=benchmark_provenance["run_pair_sha256"],
+    )
     if summary["batch_sizes"] != batch_sizes:
         raise RuntimeError("pipeline batch sizes drifted from the runner configuration")
     summary["schedule"] = schedule
@@ -895,6 +990,8 @@ def _compare_cloud(args: argparse.Namespace, stage: Path) -> dict[str, object]:
         results,
         expected_output_rows=args.expected_output_rows,
         expected_output_sha256=args.expected_output_sha256,
+        expected_benchmark_commit=args.benchmark_commit,
+        expected_run_pair_sha256=args.run_pair_sha256,
     )
     summary["cloud_validation_mode"] = (
         "cold-only" if args.cold_only else "cold-warm"
@@ -930,6 +1027,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "command": args.command,
             "argv": list(sys.argv[1:] if argv is None else argv),
             "summary": "summary.json",
+            "benchmark_provenance": summary["benchmark_provenance"],
         }
         (stage / "manifest.json").write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n"

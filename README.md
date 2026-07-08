@@ -42,6 +42,8 @@ environments. Do not use editable installs or a Python overlay. The runner
 preflights both interpreters before starting GPU work and rejects the run
 unless all of the following are true:
 
+- the benchmark checkout is clean; its Git commit and `run_pair.py` SHA-256
+  are recorded in every result and validated across both arms;
 - the configured interpreters, `sys.prefix` values, Ray module paths, commits,
   and wheel SHA-256 values identify two distinct installations;
 - both installations report the same Python implementation, build, and cache tag;

@@ -17,6 +17,10 @@ import summarize_slope
 import workload
 
 
+BENCHMARK_COMMIT = "b" * 40
+RUN_PAIR_SHA256 = "f" * 64
+
+
 def _result(version: str, elapsed: float) -> dict[str, object]:
     candidate = version == "candidate"
     return {
@@ -30,6 +34,10 @@ def _result(version: str, elapsed: float) -> dict[str, object]:
             "pipeline_stock.py": "b",
             "pipeline_candidate.py": "c",
             "workload.py": "d",
+        },
+        "benchmark_provenance": {
+            "git_commit": BENCHMARK_COMMIT,
+            "run_pair_sha256": RUN_PAIR_SHA256,
         },
         "dependencies": {"numpy": "same"},
         "input_identity": [{"path": "input.parquet", "bytes": 10}],
@@ -144,6 +152,34 @@ class BenchmarkTest(unittest.TestCase):
             )
         )
 
+    def test_partition_udf_rejects_non_native_schema_without_fallback(self):
+        class Column:
+            def __init__(self, dtype):
+                self.dtype = dtype
+
+        class Batch:
+            def __init__(self):
+                self.columns = {
+                    "txn_order": Column("float64"),
+                    **{
+                        name: Column("uint16") for name in workload.TOKEN_COLUMNS
+                    },
+                }
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, name):
+                return self.columns[name]
+
+        context = mock.Mock(input_group_boundaries=(0, 1), num_groups=1)
+        with (
+            mock.patch.object(workload, "build_sequences_gpu") as fallback,
+            self.assertRaisesRegex(TypeError, "refusing to run"),
+        ):
+            workload.build_sequences_partition_gpu(Batch(), context)
+        fallback.assert_not_called()
+
     def test_cpu_sequence_reference(self):
         rows = np.arange(36, dtype=np.uint16).reshape(3, 12)
         output = workload.build_sequences_reference(
@@ -161,6 +197,15 @@ class BenchmarkTest(unittest.TestCase):
             identity = pipeline_common.input_identity(str(root))
             self.assertEqual(len(identity), 1)
             self.assertTrue(identity[0]["path"].endswith("part.parquet"))
+
+    def test_parquet_digest_rejects_extra_output_columns(self):
+        dataset = mock.Mock()
+        dataset.schema.names = ["input_ids", "unexpected"]
+        with (
+            mock.patch("pyarrow.dataset.dataset", return_value=dataset),
+            self.assertRaisesRegex(ValueError, "only input_ids"),
+        ):
+            pipeline_common.parquet_digest("unused")
 
     def test_plan_evidence_recognizes_stable_operator_name(self):
         class Operator:
@@ -256,6 +301,26 @@ class BenchmarkTest(unittest.TestCase):
             run_pair.validate_and_summarize(
                 {"stock": [stock], "candidate": [candidate]}
             )
+
+    def test_pair_validation_requires_expected_benchmark_provenance(self):
+        results = {
+            "stock": [_result("stock", 80.0)],
+            "candidate": [_result("candidate", 10.0)],
+        }
+        with self.assertRaisesRegex(AssertionError, "expected commit"):
+            run_pair.validate_and_summarize(
+                results,
+                expected_benchmark_commit="a" * 40,
+                expected_run_pair_sha256=RUN_PAIR_SHA256,
+            )
+
+    def test_benchmark_provenance_rejects_dirty_checkout(self):
+        dirty = mock.Mock(returncode=0, stdout=" M workload.py\n")
+        with (
+            mock.patch.object(run_pair.subprocess, "run", return_value=dirty),
+            self.assertRaisesRegex(RuntimeError, "must be clean"),
+        ):
+            run_pair._benchmark_provenance()
 
     def test_local_preflight_proves_two_expected_ray_installs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -456,6 +521,10 @@ class BenchmarkTest(unittest.TestCase):
                     "stock.json",
                     "--candidate-result",
                     "candidate.json",
+                    "--benchmark-commit",
+                    BENCHMARK_COMMIT,
+                    "--run-pair-sha256",
+                    RUN_PAIR_SHA256,
                 ]
             )
         args = run_pair.parse_args(
@@ -468,6 +537,10 @@ class BenchmarkTest(unittest.TestCase):
                 "stock.json",
                 "--candidate-result",
                 "candidate.json",
+                "--benchmark-commit",
+                BENCHMARK_COMMIT,
+                "--run-pair-sha256",
+                RUN_PAIR_SHA256,
             ]
         )
         self.assertTrue(args.cold_only)
@@ -485,6 +558,8 @@ class BenchmarkTest(unittest.TestCase):
             trial=0,
             commit="a" * 40,
             wheel_sha256="b" * 64,
+            benchmark_commit=BENCHMARK_COMMIT,
+            run_pair_sha256=RUN_PAIR_SHA256,
             batch_size=2_097_152,
             num_partitions=12,
         )
@@ -604,6 +679,10 @@ class BenchmarkTest(unittest.TestCase):
                         output_root="s3://bucket/output/run",
                         commit="s" * 40,
                         wheel_sha256="1" * 64,
+                        benchmark_provenance={
+                            "git_commit": BENCHMARK_COMMIT,
+                            "run_pair_sha256": RUN_PAIR_SHA256,
+                        },
                         batch_size=1_048_576,
                         num_partitions=12,
                         cold_only=True,
@@ -718,6 +797,14 @@ class BenchmarkTest(unittest.TestCase):
                 mock.patch.object(run_cloud, "_launch_arm", side_effect=fake_launch),
                 mock.patch.object(run_pair, "main", return_value=0),
                 mock.patch.object(
+                    run_pair,
+                    "_benchmark_provenance",
+                    return_value={
+                        "git_commit": BENCHMARK_COMMIT,
+                        "run_pair_sha256": RUN_PAIR_SHA256,
+                    },
+                ),
+                mock.patch.object(
                     run_cloud, "_publish_validated_cloud_evidence"
                 ) as publish,
             ):
@@ -734,6 +821,13 @@ class BenchmarkTest(unittest.TestCase):
             self.assertEqual(
                 manifest["selected_batch_sizes"],
                 {"stock": 1_048_576, "candidate": 2_097_152},
+            )
+            self.assertEqual(
+                manifest["benchmark_provenance"],
+                {
+                    "git_commit": BENCHMARK_COMMIT,
+                    "run_pair_sha256": RUN_PAIR_SHA256,
+                },
             )
 
     def test_cloud_plan_only_has_no_cloud_mutation(self):
@@ -774,7 +868,17 @@ class BenchmarkTest(unittest.TestCase):
                 "--plan-path",
                 str(plan),
             ]
-            with mock.patch.object(run_cloud, "_delete_s3_prefix") as delete:
+            with (
+                mock.patch.object(run_cloud, "_delete_s3_prefix") as delete,
+                mock.patch.object(
+                    run_pair,
+                    "_benchmark_provenance",
+                    return_value={
+                        "git_commit": BENCHMARK_COMMIT,
+                        "run_pair_sha256": RUN_PAIR_SHA256,
+                    },
+                ),
+            ):
                 self.assertEqual(run_cloud.main(argv), 0)
             delete.assert_not_called()
             document = json.loads(plan.read_text())
@@ -782,6 +886,13 @@ class BenchmarkTest(unittest.TestCase):
             self.assertEqual(
                 document["batch_sizes"],
                 {"stock": 1_048_576, "candidate": 2_097_152},
+            )
+            self.assertEqual(
+                document["benchmark_provenance"],
+                {
+                    "git_commit": BENCHMARK_COMMIT,
+                    "run_pair_sha256": RUN_PAIR_SHA256,
+                },
             )
             self.assertEqual(len(document["attempts"]), 2)
             self.assertFalse(

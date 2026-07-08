@@ -375,6 +375,8 @@ def _pipeline_command(
     trial: int,
     commit: str,
     wheel_sha256: str,
+    benchmark_commit: str,
+    run_pair_sha256: str,
     batch_size: int,
     num_partitions: int,
 ) -> str:
@@ -402,6 +404,10 @@ def _pipeline_command(
         commit,
         "--ray-wheel-sha256",
         wheel_sha256,
+        "--benchmark-commit",
+        benchmark_commit,
+        "--run-pair-sha256",
+        run_pair_sha256,
         "--ray-address",
         "auto",
         "--batch-size",
@@ -425,6 +431,7 @@ def _launch_arm(
     output_root: str,
     commit: str,
     wheel_sha256: str,
+    benchmark_provenance: Mapping[str, str],
     batch_size: int,
     num_partitions: int,
     cold_only: bool,
@@ -536,6 +543,8 @@ def _launch_arm(
                 trial=trial,
                 commit=commit,
                 wheel_sha256=wheel_sha256,
+                benchmark_commit=benchmark_provenance["git_commit"],
+                run_pair_sha256=benchmark_provenance["run_pair_sha256"],
                 batch_size=batch_size,
                 num_partitions=num_partitions,
             )
@@ -723,6 +732,7 @@ def _plan_document(
     *,
     commits: Mapping[str, str],
     hashes: Mapping[str, str],
+    benchmark_provenance: Mapping[str, str],
     stage: Path,
 ) -> dict[str, object]:
     template = args.cluster_template.read_text()
@@ -775,6 +785,7 @@ def _plan_document(
         "expected_output_sha256": args.expected_output_sha256,
         "commits": dict(commits),
         "wheel_sha256": dict(hashes),
+        "benchmark_provenance": dict(benchmark_provenance),
         "cluster_template_sha256": _sha256(args.cluster_template),
         "stage": str(stage),
         "attempts": attempts,
@@ -832,6 +843,7 @@ def _publish_validated_cloud_evidence(
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+    benchmark_provenance = run_pair._benchmark_provenance()
     wheels = {
         "stock": args.stock_wheel.resolve(),
         "candidate": args.candidate_wheel.resolve(),
@@ -845,7 +857,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if hashes["stock"] == hashes["candidate"]:
         raise ValueError("stock and candidate wheels are byte-identical")
     stage = ROOT / f".cloud-run-{args.run_id}"
-    plan = _plan_document(args, commits=commits, hashes=hashes, stage=stage)
+    plan = _plan_document(
+        args,
+        commits=commits,
+        hashes=hashes,
+        benchmark_provenance=benchmark_provenance,
+        stage=stage,
+    )
     plan_path = args.plan_path or ROOT / "artifacts" / "plans" / f"{args.run_id}.json"
     _write_json(plan_path, plan)
     if args.plan_only:
@@ -923,6 +941,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     output_root=run_output,
                     commit=commits[arm],
                     wheel_sha256=hashes[arm],
+                    benchmark_provenance=benchmark_provenance,
                     batch_size=batch_size,
                     num_partitions=args.num_partitions,
                     cold_only=args.cold_only,
@@ -933,7 +952,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 preflights.append((cohort, arm, preflight))
 
         pair_root = stage / "validated-pair"
-        compare_argv = ["--artifact-root", str(pair_root), "compare"]
+        compare_argv = [
+            "--artifact-root",
+            str(pair_root),
+            "compare",
+            "--benchmark-commit",
+            benchmark_provenance["git_commit"],
+            "--run-pair-sha256",
+            benchmark_provenance["run_pair_sha256"],
+        ]
         if args.cold_only:
             compare_argv.extend(
                 [
@@ -959,6 +986,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "input": args.input,
             "commits": commits,
             "wheel_sha256": hashes,
+            "benchmark_provenance": benchmark_provenance,
             "requested_batch_sizes": batch_sizes,
             "selected_batch_sizes": selected_batch_sizes,
             "cold_only": args.cold_only,
