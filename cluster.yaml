@@ -1,6 +1,6 @@
 # Render the four placeholders once for stock and once for candidate. The only
 # arm-specific values are cluster name and Ray wheel; every workload setting is
-# passed to the same pipeline.py.
+# passed to the explicit stock or candidate pipeline entrypoint.
 cluster_name: __CLUSTER_NAME__
 max_workers: 3
 upscaling_speed: 1.0

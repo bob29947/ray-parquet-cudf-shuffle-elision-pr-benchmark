@@ -25,12 +25,10 @@ REMOTE_ROOT = "/home/ray/benchmark"
 REMOTE_RESULTS = f"{REMOTE_ROOT}/results"
 COHORTS = (("stock-first", ("stock", "candidate")),)
 CLUSTER_NAME_RE = re.compile(r"ray-elision-[a-z0-9-]+")
-CUDA_READ_ERROR_MARKERS = (
-    "MapBatches(OptimalCudfTokenizer)",
-    "cudaErrorInvalidValue",
-)
 BENCHMARK_FILES = (
-    "pipeline.py",
+    "pipeline_common.py",
+    "pipeline_stock.py",
+    "pipeline_candidate.py",
     "workload.py",
     "run_pair.py",
     "run_cloud.py",
@@ -39,13 +37,12 @@ BENCHMARK_FILES = (
 
 
 class PipelineExecutionError(RuntimeError):
-    def __init__(self, returncode: int, log_path: Path, output: str):
+    def __init__(self, returncode: int, log_path: Path):
         super().__init__(
             f"pipeline failed with exit code {returncode}; see {log_path}"
         )
         self.returncode = returncode
         self.log_path = log_path
-        self.output = output
 
 
 def _sha256(path: Path) -> str:
@@ -100,16 +97,6 @@ def _run(
             f"command failed with exit code {completed.returncode}{location}"
         )
     return completed
-
-
-def _is_stock_cuda_read_error(output: str) -> bool:
-    return (
-        all(marker in output for marker in CUDA_READ_ERROR_MARKERS)
-        and (
-            "cudf.DataFrame.from_arrow" in output
-            or "pylibcudf.column.Column.from_arrow" in output
-        )
-    )
 
 
 def _render_config(
@@ -378,6 +365,7 @@ def _preflight(argv: Sequence[str]) -> int:
 
 def _pipeline_command(
     *,
+    arm: str,
     input_uri: str,
     output_uri: str,
     result_path: str,
@@ -390,10 +378,12 @@ def _pipeline_command(
     batch_size: int,
     num_partitions: int,
 ) -> str:
+    if arm not in run_pair.PIPELINE_ENTRYPOINTS:
+        raise ValueError(f"unknown benchmark arm: {arm}")
     argv = [
         "python",
         "-u",
-        "pipeline.py",
+        run_pair.PIPELINE_ENTRYPOINTS[arm],
         "--input",
         input_uri,
         "--output",
@@ -464,10 +454,6 @@ def _launch_arm(
         prefix = "teardown_" if teardown else ""
         attempt[f"{prefix}error_type"] = type(error).__name__
         attempt[f"{prefix}error"] = str(error)
-        if not teardown and isinstance(error, PipelineExecutionError):
-            attempt["stock_cuda_read_error"] = _is_stock_cuda_read_error(
-                error.output
-            )
         _write_json(attempt_root / "attempt.json", attempt)
 
     failure: BaseException | None = None
@@ -538,6 +524,7 @@ def _launch_arm(
             label = f"{cohort}-{arm}-a{attempt_index}-{trial}"
             remote_result = f"{remote}/{trial}.json"
             command = _pipeline_command(
+                arm=arm,
                 input_uri=input_uri,
                 output_uri=_join_s3(
                     output_root, cohort, arm, f"a{attempt_index}", trial
@@ -573,9 +560,7 @@ def _launch_arm(
                 timeout_seconds=7_200,
             )
             if completed.returncode:
-                raise PipelineExecutionError(
-                    completed.returncode, pipeline_log, completed.stdout or ""
-                )
+                raise PipelineExecutionError(completed.returncode, pipeline_log)
             orchestrator_completed_at_unix_ns = time.time_ns()
             local_result = attempt_root / f"{trial}.json"
             _run(
@@ -680,8 +665,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--input", required=True)
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--stock-batch-size", type=int, default=1_048_576)
-    parser.add_argument("--stock-fallback-batch-size", type=int)
-    parser.add_argument("--candidate-batch-size", type=int, default=1_048_576)
+    parser.add_argument("--candidate-batch-size", type=int, default=2_097_152)
     parser.add_argument("--num-partitions", type=int, default=8)
     parser.add_argument("--cold-only", action="store_true")
     parser.add_argument("--expected-output-rows", type=int)
@@ -718,16 +702,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         parser.error("cloud input and output must be s3:// URIs")
     if args.stock_batch_size < 1 or args.candidate_batch_size < 1:
         parser.error("cloud batch sizes must be positive")
-    if args.stock_fallback_batch_size is not None and (
-        args.stock_fallback_batch_size < 1
-        or args.stock_fallback_batch_size >= args.stock_batch_size
-    ):
-        parser.error(
-            "--stock-fallback-batch-size must be positive and smaller than "
-            "--stock-batch-size"
-        )
-    if args.stock_fallback_batch_size is not None and not args.cold_only:
-        parser.error("--stock-fallback-batch-size requires --cold-only")
     if args.num_partitions < 1 or args.num_partitions % 4:
         parser.error("--num-partitions must be positive and divisible by four")
     if args.cold_only:
@@ -754,37 +728,36 @@ def _plan_document(
     template = args.cluster_template.read_text()
     benchmark_directory = stage / "benchmark"
     attempts = []
+    batch_sizes = {
+        "stock": args.stock_batch_size,
+        "candidate": args.candidate_batch_size,
+    }
     for cohort, order in COHORTS:
         for arm_ordinal, arm in enumerate(order):
-            batches = [
-                args.stock_batch_size if arm == "stock" else args.candidate_batch_size
-            ]
-            if arm == "stock" and args.stock_fallback_batch_size is not None:
-                batches.append(args.stock_fallback_batch_size)
-            for attempt_index, batch_size in enumerate(batches):
-                cluster_name = (
-                    f"ray-elision-{args.run_id}-{cohort[:2]}-{arm[0]}-a{attempt_index}"
-                )
-                wheel = args.stock_wheel if arm == "stock" else args.candidate_wheel
-                wheel_directory = stage / "wheels" / arm
-                rendered = _render_config(
-                    template,
-                    cluster_name=cluster_name,
-                    benchmark_directory=benchmark_directory,
-                    wheel_directory=wheel_directory,
-                    wheel_name=wheel.name,
-                )
-                attempts.append(
-                    {
-                        "arm": arm,
-                        "arm_ordinal": arm_ordinal,
-                        "attempt_index": attempt_index,
-                        "batch_size": batch_size,
-                        "cluster_name": cluster_name,
-                        "cohort": cohort,
-                        "config_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
-                    }
-                )
+            attempt_index = 0
+            cluster_name = (
+                f"ray-elision-{args.run_id}-{cohort[:2]}-{arm[0]}-a{attempt_index}"
+            )
+            wheel = args.stock_wheel if arm == "stock" else args.candidate_wheel
+            wheel_directory = stage / "wheels" / arm
+            rendered = _render_config(
+                template,
+                cluster_name=cluster_name,
+                benchmark_directory=benchmark_directory,
+                wheel_directory=wheel_directory,
+                wheel_name=wheel.name,
+            )
+            attempts.append(
+                {
+                    "arm": arm,
+                    "arm_ordinal": arm_ordinal,
+                    "attempt_index": attempt_index,
+                    "batch_size": batch_sizes[arm],
+                    "cluster_name": cluster_name,
+                    "cohort": cohort,
+                    "config_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                }
+            )
     return {
         "schema_version": 1,
         "run_id": args.run_id,
@@ -797,6 +770,7 @@ def _plan_document(
         "output": _join_s3(args.output_root, args.run_id),
         "artifact_root": str(args.artifact_root.resolve()),
         "num_partitions": args.num_partitions,
+        "batch_sizes": batch_sizes,
         "expected_output_rows": args.expected_output_rows,
         "expected_output_sha256": args.expected_output_sha256,
         "commits": dict(commits),
@@ -827,48 +801,6 @@ def _preserve_failed_run(stage: Path, destination: Path, run_id: str) -> Path:
         elif source.is_file():
             shutil.copy2(source, failure_root / name)
     return failure_root
-
-
-def _candidate_partial_summary(
-    result_path: Path,
-    *,
-    expected_rows: int,
-    expected_sha256: str | None,
-    result_reference: str | None = None,
-) -> dict[str, object]:
-    result = json.loads(result_path.read_text())
-    digest = result["logical_digest"]
-    expected_contract = {
-        "algorithm": "sha256-sorted-row-sha256-v1",
-        "dtype": "uint16",
-        "shape": [4096],
-        "rows": expected_rows,
-    }
-    for field, expected in expected_contract.items():
-        if digest.get(field) != expected:
-            raise AssertionError(
-                f"candidate-only digest {field} must be {expected!r}"
-            )
-    if expected_sha256 is not None and digest.get("sha256") != expected_sha256:
-        raise AssertionError("candidate-only output missed the canonical digest")
-    plan = result["plan"]
-    if (
-        result.get("optimizer_api_supported") is not True
-        or int(plan["optimizer_operator_count"]) != 1
-        or plan["exchange_operator_names"]
-    ):
-        raise AssertionError("candidate-only result did not use shuffle elision")
-    return {
-        "schema_version": 1,
-        "validated_candidate_only": True,
-        "paired": False,
-        "pipeline_elapsed_s": float(result["pipeline_elapsed_s"]),
-        "logical_digest": digest,
-        "semantic_configuration": result["semantic_configuration"],
-        "plan": plan,
-        "runtime": result["runtime"],
-        "result": result_reference or str(result_path),
-    }
 
 
 def _publish_validated_cloud_evidence(
@@ -937,12 +869,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     preflights: list[tuple[str, str, Path]] = []
     config_hashes = {}
     selected_batch_sizes = {}
-    fallback = {
-        "configured": args.stock_fallback_batch_size is not None,
-        "used": False,
-        "reason": None,
-    }
-    terminal_errors = {}
     succeeded = False
     output_cleanup_verified = False
     preserved_failure_root: Path | None = None
@@ -955,119 +881,56 @@ def main(argv: Sequence[str] | None = None) -> int:
                 mounted_wheel = wheel_directory / wheels[arm].name
                 if not mounted_wheel.exists():
                     shutil.copy2(wheels[arm], mounted_wheel)
-                attempt_batches = [batch_sizes[arm]]
-                if arm == "stock" and args.stock_fallback_batch_size is not None:
-                    attempt_batches.append(args.stock_fallback_batch_size)
-                arm_succeeded = False
-                for attempt_index, batch_size in enumerate(attempt_batches):
-                    cluster_name = (
-                        f"ray-elision-{args.run_id}-{cohort[:2]}-"
-                        f"{arm[0]}-a{attempt_index}"
-                    )
-                    rendered = _render_config(
-                        template,
-                        cluster_name=cluster_name,
-                        benchmark_directory=benchmark_directory,
-                        wheel_directory=wheel_directory,
-                        wheel_name=mounted_wheel.name,
-                    )
-                    config = (
-                        stage / "clusters" / f"{cohort}-{arm}-a{attempt_index}.yaml"
-                    )
-                    config.parent.mkdir(parents=True, exist_ok=True)
-                    config.write_text(rendered)
-                    key = f"{cohort}/{arm}/a{attempt_index}"
-                    config_hashes[key] = hashlib.sha256(rendered.encode()).hexdigest()
-                    expected_hash = next(
-                        item["config_sha256"]
-                        for item in plan["attempts"]
-                        if item["cohort"] == cohort
-                        and item["arm"] == arm
-                        and item["attempt_index"] == attempt_index
-                    )
-                    if config_hashes[key] != expected_hash:
-                        raise RuntimeError("rendered cluster config drifted from plan")
-                    attempt_root = (
-                        stage
-                        / "attempts"
-                        / f"{arm}-a{attempt_index}-b{batch_size}"
-                    )
-                    try:
-                        results, preflight = _launch_arm(
-                            ray_cli=args.ray_cli,
-                            config=config,
-                            cluster_name=cluster_name,
-                            cohort=cohort,
-                            arm=arm,
-                            arm_ordinal=arm_ordinal,
-                            attempt_index=attempt_index,
-                            input_uri=args.input,
-                            output_root=run_output,
-                            commit=commits[arm],
-                            wheel_sha256=hashes[arm],
-                            batch_size=batch_size,
-                            num_partitions=args.num_partitions,
-                            cold_only=args.cold_only,
-                            attempt_root=attempt_root,
-                        )
-                    except PipelineExecutionError as error:
-                        known_stock_error = (
-                            arm == "stock"
-                            and _is_stock_cuda_read_error(error.output)
-                        )
-                        can_retry = (
-                            known_stock_error
-                            and attempt_index == 0
-                            and len(attempt_batches) == 2
-                        )
-                        if can_retry:
-                            fallback.update(
-                                used=True,
-                                reason="stock_arrow_to_cudf_cudaErrorInvalidValue",
-                            )
-                            continue
-                        terminal_known_stock_error = (
-                            known_stock_error
-                            and args.cold_only
-                            and attempt_index == len(attempt_batches) - 1
-                        )
-                        if not terminal_known_stock_error:
-                            raise
-                        terminal_errors[arm] = {
-                            "error": str(error),
-                            "attempt_index": attempt_index,
-                            "batch_size": batch_size,
-                            "reason": "stock_arrow_to_cudf_cudaErrorInvalidValue",
-                        }
-                        break
-                    selected_batch_sizes[arm] = batch_size
-                    arm_succeeded = True
-                    break
-                if not arm_succeeded and arm not in terminal_errors:
-                    raise RuntimeError(f"no successful {arm} cloud attempt")
-                if not arm_succeeded:
-                    continue
+                attempt_index = 0
+                batch_size = batch_sizes[arm]
+                cluster_name = (
+                    f"ray-elision-{args.run_id}-{cohort[:2]}-"
+                    f"{arm[0]}-a{attempt_index}"
+                )
+                rendered = _render_config(
+                    template,
+                    cluster_name=cluster_name,
+                    benchmark_directory=benchmark_directory,
+                    wheel_directory=wheel_directory,
+                    wheel_name=mounted_wheel.name,
+                )
+                config = stage / "clusters" / f"{cohort}-{arm}-a{attempt_index}.yaml"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(rendered)
+                key = f"{cohort}/{arm}/a{attempt_index}"
+                config_hashes[key] = hashlib.sha256(rendered.encode()).hexdigest()
+                expected_hash = next(
+                    item["config_sha256"]
+                    for item in plan["attempts"]
+                    if item["cohort"] == cohort
+                    and item["arm"] == arm
+                    and item["attempt_index"] == attempt_index
+                )
+                if config_hashes[key] != expected_hash:
+                    raise RuntimeError("rendered cluster config drifted from plan")
+                attempt_root = (
+                    stage / "attempts" / f"{arm}-a{attempt_index}-b{batch_size}"
+                )
+                results, preflight = _launch_arm(
+                    ray_cli=args.ray_cli,
+                    config=config,
+                    cluster_name=cluster_name,
+                    cohort=cohort,
+                    arm=arm,
+                    arm_ordinal=arm_ordinal,
+                    attempt_index=attempt_index,
+                    input_uri=args.input,
+                    output_root=run_output,
+                    commit=commits[arm],
+                    wheel_sha256=hashes[arm],
+                    batch_size=batch_size,
+                    num_partitions=args.num_partitions,
+                    cold_only=args.cold_only,
+                    attempt_root=attempt_root,
+                )
+                selected_batch_sizes[arm] = batch_size
                 (stock_results if arm == "stock" else candidate_results).extend(results)
                 preflights.append((cohort, arm, preflight))
-
-        if terminal_errors:
-            if len(candidate_results) != 1:
-                raise RuntimeError(
-                    "stock failed and candidate evidence was not completed"
-                )
-            partial = _candidate_partial_summary(
-                candidate_results[0],
-                expected_rows=args.expected_output_rows,
-                expected_sha256=args.expected_output_sha256,
-                result_reference=candidate_results[0].relative_to(stage).as_posix(),
-            )
-            partial["terminal_errors"] = terminal_errors
-            partial["fallback"] = fallback
-            _write_json(stage / "partial-summary.json", partial)
-            raise RuntimeError(
-                "stock failed at the documented fallback; candidate-only "
-                "evidence was retained"
-            )
 
         pair_root = stage / "validated-pair"
         compare_argv = ["--artifact-root", str(pair_root), "compare"]
@@ -1098,7 +961,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "wheel_sha256": hashes,
             "requested_batch_sizes": batch_sizes,
             "selected_batch_sizes": selected_batch_sizes,
-            "fallback": fallback,
             "cold_only": args.cold_only,
             "num_partitions": args.num_partitions,
             "expected_output_rows": args.expected_output_rows,

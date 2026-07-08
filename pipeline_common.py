@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Run the real Parquet -> GPU tokenize -> group -> sequence -> Parquet pipeline."""
+"""Shared machinery for the stock and candidate benchmark entrypoints."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import importlib.metadata
-import inspect
 import json
 import os
+import platform
 import sys
 import time
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping
 
 import numpy as np
 
@@ -23,19 +23,23 @@ from workload import (
     SEQUENCE_CHUNK_SIZE,
     SEQUENCE_LENGTH,
     OptimalCudfTokenizer,
-    build_sequences_gpu,
-    build_sequences_partition_gpu,
 )
 
 
-OPT_IN_PARAMETER = "parquet_cudf_shuffle_elision"
-FAST_OPERATOR = "parquetcudfshuffleelision"
-SHUFFLE_BYTES_PER_INPUT_ROW = 42.0
-PEAK_GPU_BYTES_PER_INPUT_ROW = 512.0
-GPU_MEMORY_BYTES = 24 * 1024**3
+FAST_OPERATOR = "parquetcudfmapgrouppartitions"
+PIPELINE_SOURCES = (
+    "pipeline_common.py",
+    "pipeline_stock.py",
+    "pipeline_candidate.py",
+    "workload.py",
+)
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def parse_args(
+    argv: list[str] | None = None,
+    *,
+    default_batch_size: int,
+) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, help="Local path or s3:// URI")
     parser.add_argument("--output", required=True, help="Local path or s3:// URI")
@@ -48,7 +52,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ray-wheel-sha256")
     parser.add_argument("--actors", type=int, default=4)
     parser.add_argument("--num-partitions", type=int, default=8)
-    parser.add_argument("--batch-size", type=int, default=1_048_576)
+    parser.add_argument("--batch-size", type=int, default=default_batch_size)
     parser.add_argument("--num-cpus-per-worker", type=float, default=1.0)
     parser.add_argument("--num-gpus-per-worker", type=float, default=1.0)
     parser.add_argument("--cluster-cpus", type=int, default=64)
@@ -119,61 +123,22 @@ def semantic_configuration(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
-def optimizer_kwargs(ray_data: object, map_groups: object) -> dict[str, object]:
-    """Return the explicit opt-in only when this Ray exposes the named API."""
-    if OPT_IN_PARAMETER not in inspect.signature(map_groups).parameters:
-        return {}
-    config_type = getattr(ray_data, "ParquetCudfShuffleElisionConfig", None)
-    if config_type is None:
-        raise RuntimeError(
-            f"map_groups exposes {OPT_IN_PARAMETER!r}, but ray.data does not export "
-            "ParquetCudfShuffleElisionConfig"
-        )
-    return {
-        OPT_IN_PARAMETER: config_type(
-            partition_fn=build_sequences_partition_gpu,
-            shuffle_bytes_per_input_row=SHUFFLE_BYTES_PER_INPUT_ROW,
-            peak_gpu_bytes_per_input_row=PEAK_GPU_BYTES_PER_INPUT_ROW,
-            gpu_memory_bytes=GPU_MEMORY_BYTES,
-        )
-    }
-
-
-def build_pipeline(args: argparse.Namespace):
-    """Build the same natural application pipeline on both Ray versions."""
+def build_tokenized(args: argparse.Namespace):
+    """Build the read and tokenizer prefix shared by both benchmark arms."""
     import ray.data as ray_data
     from ray.data.context import DataContext, ShuffleStrategy
 
     DataContext.get_current().shuffle_strategy = ShuffleStrategy.HASH_SHUFFLE
     source = ray_data.read_parquet(args.input, columns=list(PROJECTION))
-    tokenized = source.map_batches(
+    return source.map_batches(
         OptimalCudfTokenizer,
         fn_constructor_kwargs={"merchant_hash_size": MERCHANT_HASH_SIZE},
         batch_size=args.batch_size,
         batch_format="cudf",
-        compute=ray_data.ActorPoolStrategy(
-            size=args.actors,
-            max_tasks_in_flight_per_actor=1,
-        ),
+        compute=ray_data.ActorPoolStrategy(size=args.actors),
         num_cpus=args.num_cpus_per_worker,
         num_gpus=args.num_gpus_per_worker,
-        zero_copy_batch=True,
-        udf_modifying_row_count=False,
     )
-    grouped = tokenized.groupby(list(GROUP_KEYS), num_partitions=args.num_partitions)
-    map_groups_kwargs = {
-        "fn_kwargs": {
-            "sequence_length": SEQUENCE_LENGTH,
-            "chunk_size": SEQUENCE_CHUNK_SIZE,
-        },
-        "batch_format": "cudf",
-        "compute": ray_data.TaskPoolStrategy(size=args.actors),
-        "num_cpus": args.num_cpus_per_worker,
-        "num_gpus": args.num_gpus_per_worker,
-        "zero_copy_batch": True,
-    }
-    map_groups_kwargs.update(optimizer_kwargs(ray_data, grouped.map_groups))
-    return grouped.map_groups(build_sequences_gpu, **map_groups_kwargs)
 
 
 def _walk_summaries(summary: object) -> Iterable[object]:
@@ -360,11 +325,30 @@ def _write_json(path: Path, document: Mapping[str, object]) -> None:
     temporary.replace(path)
 
 
-def main(argv: list[str] | None = None) -> int:
+def run_pipeline(
+    build_pipeline: Callable[[argparse.Namespace], object],
+    *,
+    execution_api: str,
+    argv: list[str] | None = None,
+) -> int:
+    """Run one explicit benchmark arm and persist its evidence."""
+    if execution_api not in {"map_groups", "map_group_partitions"}:
+        raise ValueError(f"unknown execution API: {execution_api}")
     process_started_at_unix_ns = time.time_ns()
-    args = parse_args(argv)
+    default_batch_size = (
+        1_048_576 if execution_api == "map_groups" else 2_097_152
+    )
+    args = parse_args(argv, default_batch_size=default_batch_size)
     import ray
     from ray.data.grouped_data import GroupedData
+
+    api_supported = hasattr(GroupedData, "map_group_partitions")
+    expected_api_support = execution_api == "map_group_partitions"
+    if api_supported is not expected_api_support:
+        raise RuntimeError(
+            f"{execution_api} entrypoint expected map_group_partitions API "
+            f"support to be {expected_api_support}, got {api_supported}"
+        )
 
     init_kwargs: dict[str, object] = {}
     if args.ray_address:
@@ -423,14 +407,19 @@ def main(argv: list[str] | None = None) -> int:
             "completed_at_unix_ns": process_completed_at_unix_ns,
             "semantic_configuration": semantic_configuration(args),
             "input_identity": input_before,
-            "optimizer_api_supported": OPT_IN_PARAMETER
-            in inspect.signature(GroupedData.map_groups).parameters,
+            "execution_api": execution_api,
+            "map_group_partitions_api_supported": api_supported,
             "pipeline_elapsed_s": elapsed,
             "logical_digest": logical_digest,
             "plan": plan_evidence(dataset, stats),
             "stats": stats,
             "runtime": {
                 "python": sys.executable,
+                "python_implementation": platform.python_implementation(),
+                "python_version": sys.version,
+                "python_cache_tag": sys.implementation.cache_tag,
+                "sys_prefix": sys.prefix,
+                "ray_file": ray.__file__,
                 "ray_version": ray.__version__,
                 "ray_commit": getattr(ray, "__commit__", None),
                 "ray_wheel_sha256": installed_wheel_sha256,
@@ -439,14 +428,10 @@ def main(argv: list[str] | None = None) -> int:
             "dependencies": dependency_versions(),
             "source_sha256": {
                 name: _sha256(Path(__file__).with_name(name))
-                for name in ("pipeline.py", "workload.py")
+                for name in PIPELINE_SOURCES
             },
         }
         _write_json(args.result, result)
     finally:
         ray.shutdown()
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

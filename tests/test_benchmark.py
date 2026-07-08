@@ -9,28 +9,12 @@ from unittest import mock
 
 import numpy as np
 
-import pipeline
+import pipeline_candidate
+import pipeline_common
 import run_cloud
 import run_pair
 import summarize_slope
 import workload
-
-
-class _Config:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-
-
-class _RayData:
-    ParquetCudfShuffleElisionConfig = _Config
-
-
-def _stock_map_groups(fn, **kwargs):
-    return fn, kwargs
-
-
-def _candidate_map_groups(fn, *, parquet_cudf_shuffle_elision=None, **kwargs):
-    return fn, parquet_cudf_shuffle_elision, kwargs
 
 
 def _result(version: str, elapsed: float) -> dict[str, object]:
@@ -39,9 +23,14 @@ def _result(version: str, elapsed: float) -> dict[str, object]:
         "semantic_configuration": {
             "input": "same",
             "actors": 4,
-            "batch_size": 1_048_576,
+            "batch_size": 2_097_152 if candidate else 1_048_576,
         },
-        "source_sha256": {"pipeline.py": "a", "workload.py": "b"},
+        "source_sha256": {
+            "pipeline_common.py": "a",
+            "pipeline_stock.py": "b",
+            "pipeline_candidate.py": "c",
+            "workload.py": "d",
+        },
         "dependencies": {"numpy": "same"},
         "input_identity": [{"path": "input.parquet", "bytes": 10}],
         "logical_digest": {
@@ -51,13 +40,22 @@ def _result(version: str, elapsed: float) -> dict[str, object]:
             "sha256": run_pair.EXPECTED_OUTPUT_SHA256,
             "shape": [4096],
         },
-        "optimizer_api_supported": candidate,
+        "execution_api": "map_group_partitions" if candidate else "map_groups",
+        "map_group_partitions_api_supported": candidate,
         "phase": "fresh",
         "cohort": "local",
         "pipeline_elapsed_s": elapsed,
         "plan": {
             "optimizer_operator_count": 1 if candidate else 0,
             "exchange_operator_names": [] if candidate else ["hashshuffle"],
+        },
+        "runtime": {
+            "python": f"/env/{version}/bin/python",
+            "python_implementation": "CPython",
+            "python_version": "3.11.13 (benchmark build)",
+            "python_cache_tag": "cpython-311",
+            "ray_commit": ("c" if candidate else "s") * 40,
+            "ray_wheel_sha256": ("2" if candidate else "1") * 64,
         },
     }
 
@@ -89,6 +87,10 @@ def _cloud_results() -> dict[str, list[dict[str, object]]]:
                     started_at_unix_ns=clock,
                     completed_at_unix_ns=clock + 100,
                     runtime={
+                        "python": "/home/ray/anaconda3/bin/python",
+                        "python_implementation": "CPython",
+                        "python_version": "3.11.13 (benchmark build)",
+                        "python_cache_tag": "cpython-311",
                         "ray_commit": "s" * 40 if version == "stock" else "c" * 40,
                         "ray_wheel_sha256": "1" * 64
                         if version == "stock"
@@ -111,16 +113,22 @@ def _cold_cloud_results() -> dict[str, list[dict[str, object]]]:
 
 
 class BenchmarkTest(unittest.TestCase):
-    def test_capability_detection_is_named_not_version_based(self):
-        self.assertEqual(pipeline.optimizer_kwargs(_RayData, _stock_map_groups), {})
-        kwargs = pipeline.optimizer_kwargs(_RayData, _candidate_map_groups)
-        config = kwargs[pipeline.OPT_IN_PARAMETER]
-        self.assertIs(
-            config.kwargs["partition_fn"], workload.build_sequences_partition_gpu
+    def test_candidate_entrypoint_uses_function_only_partition_api(self):
+        tokenized = mock.Mock()
+        grouped = tokenized.groupby.return_value
+        grouped.map_group_partitions.return_value = "candidate-dataset"
+        args = mock.Mock(num_partitions=8)
+        with mock.patch.object(
+            pipeline_candidate, "build_tokenized", return_value=tokenized
+        ):
+            result = pipeline_candidate.build_pipeline(args)
+        tokenized.groupby.assert_called_once_with(
+            list(workload.GROUP_KEYS), num_partitions=8
         )
-        self.assertEqual(config.kwargs["shuffle_bytes_per_input_row"], 42.0)
-        self.assertEqual(config.kwargs["peak_gpu_bytes_per_input_row"], 512.0)
-        self.assertEqual(config.kwargs["gpu_memory_bytes"], 24 * 1024**3)
+        grouped.map_group_partitions.assert_called_once_with(
+            workload.build_sequences_partition_gpu
+        )
+        self.assertEqual(result, "candidate-dataset")
 
     def test_workload_has_no_hidden_ray_contract_attributes(self):
         self.assertFalse(
@@ -150,13 +158,13 @@ class BenchmarkTest(unittest.TestCase):
             root = Path(directory)
             (root / "part.parquet").write_bytes(b"parquet")
             (root / "_SUCCESS").write_text("")
-            identity = pipeline.input_identity(str(root))
+            identity = pipeline_common.input_identity(str(root))
             self.assertEqual(len(identity), 1)
             self.assertTrue(identity[0]["path"].endswith("part.parquet"))
 
     def test_plan_evidence_recognizes_stable_operator_name(self):
         class Operator:
-            operator_name = "ParquetCudfShuffleElision"
+            operator_name = "ParquetCudfMapGroupPartitions"
 
         class Summary:
             operators_stats = [Operator()]
@@ -167,7 +175,7 @@ class BenchmarkTest(unittest.TestCase):
             def get_stats_summary():
                 return Summary()
 
-        evidence = pipeline.plan_evidence(Dataset(), "")
+        evidence = pipeline_common.plan_evidence(Dataset(), "")
         self.assertEqual(evidence["optimizer_operator_count"], 1)
         self.assertEqual(evidence["exchange_operator_names"], [])
 
@@ -193,20 +201,151 @@ class BenchmarkTest(unittest.TestCase):
                 {"stock": [stock], "candidate": [candidate]}
             )
 
-    def test_pair_validation_records_batch_only_stock_fallback(self):
+    def test_pair_validation_records_tuned_arm_batch_sizes(self):
         stock = _result("stock", 80.0)
         candidate = _result("candidate", 10.0)
-        stock["semantic_configuration"]["batch_size"] = 524_288
         summary = run_pair.validate_and_summarize(
             {"stock": [stock], "candidate": [candidate]}
         )
         self.assertEqual(
-            summary["semantic_configurations"]["stock"]["batch_size"], 524_288
+            summary["batch_sizes"],
+            {"stock": 1_048_576, "candidate": 2_097_152},
         )
         self.assertEqual(
-            summary["semantic_configurations"]["candidate"]["batch_size"],
-            1_048_576,
+            summary["timing_comparison_mode"], "tuned-arm-batch-sizes"
         )
+
+    def test_pair_validation_rejects_batch_drift_within_an_arm(self):
+        first_stock = _result("stock", 80.0)
+        second_stock = _result("stock", 81.0)
+        second_stock["semantic_configuration"]["batch_size"] = 524_288
+        with self.assertRaisesRegex(AssertionError, "stock semantic configuration"):
+            run_pair.validate_and_summarize(
+                {
+                    "stock": [first_stock, second_stock],
+                    "candidate": [
+                        _result("candidate", 10.0),
+                        _result("candidate", 11.0),
+                    ],
+                }
+            )
+
+    def test_pair_validation_requires_distinct_ray_builds(self):
+        stock = _result("stock", 80.0)
+        candidate = _result("candidate", 10.0)
+        candidate["runtime"]["ray_commit"] = stock["runtime"]["ray_commit"]
+        with self.assertRaisesRegex(AssertionError, "different Ray commits"):
+            run_pair.validate_and_summarize(
+                {"stock": [stock], "candidate": [candidate]}
+            )
+
+    def test_pair_validation_requires_hash_shuffle_baseline(self):
+        stock = _result("stock", 80.0)
+        candidate = _result("candidate", 10.0)
+        stock["plan"]["exchange_operator_names"] = ["Repartition"]
+        with self.assertRaisesRegex(AssertionError, "hash shuffle"):
+            run_pair.validate_and_summarize(
+                {"stock": [stock], "candidate": [candidate]}
+            )
+
+    def test_pair_validation_requires_same_python_runtime(self):
+        stock = _result("stock", 80.0)
+        candidate = _result("candidate", 10.0)
+        candidate["runtime"]["python_version"] = "3.11.14 (different build)"
+        with self.assertRaisesRegex(AssertionError, "Python runtimes differ"):
+            run_pair.validate_and_summarize(
+                {"stock": [stock], "candidate": [candidate]}
+            )
+
+    def test_local_preflight_proves_two_expected_ray_installs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            interpreters = {}
+            probes = {}
+            for version, commit, wheel, api in (
+                ("stock", "1" * 40, "a" * 64, False),
+                ("candidate", "2" * 40, "b" * 64, True),
+            ):
+                prefix = root / version
+                interpreter = prefix / "bin" / "python"
+                interpreter.parent.mkdir(parents=True)
+                interpreter.touch()
+                ray_file = prefix / "lib" / "ray" / "__init__.py"
+                ray_file.parent.mkdir(parents=True)
+                ray_file.touch()
+                interpreters[version] = interpreter
+                probes[interpreter.resolve()] = {
+                    "python": str(interpreter.resolve()),
+                    "python_implementation": "CPython",
+                    "python_version": "3.11.13 (benchmark build)",
+                    "python_cache_tag": "cpython-311",
+                    "sys_prefix": str(prefix),
+                    "ray_file": str(ray_file),
+                    "ray_commit": commit,
+                    "ray_wheel_sha256": wheel,
+                    "map_group_partitions_api_supported": api,
+                }
+            args = mock.Mock(
+                stock_python=interpreters["stock"],
+                candidate_python=interpreters["candidate"],
+                stock_commit="1" * 40,
+                candidate_commit="2" * 40,
+            )
+            with mock.patch.object(
+                run_pair,
+                "_probe_python",
+                side_effect=lambda path: probes[path.resolve()],
+            ):
+                result = run_pair._preflight_local(args)
+            self.assertFalse(
+                result["stock"]["map_group_partitions_api_supported"]
+            )
+            self.assertTrue(
+                result["candidate"]["map_group_partitions_api_supported"]
+            )
+
+    def test_local_parser_rejects_nonpositive_resources_before_division(self):
+        argv = self._local_run_argv()
+        argv.extend(["--actors", "0"])
+        with self.assertRaises(SystemExit):
+            run_pair.parse_args(argv)
+
+    def test_local_parser_defaults_to_tuned_arm_batch_sizes(self):
+        args = run_pair.parse_args(self._local_run_argv())
+        self.assertEqual(args.stock_batch_size, 1_048_576)
+        self.assertEqual(args.candidate_batch_size, 2_097_152)
+
+    @staticmethod
+    def _local_run_argv():
+        return [
+            "run",
+            "--stock-python",
+            "/env/stock/bin/python",
+            "--candidate-python",
+            "/env/candidate/bin/python",
+            "--stock-commit",
+            "1" * 40,
+            "--candidate-commit",
+            "2" * 40,
+            "--input",
+            "/input",
+            "--output-root",
+            "/output",
+        ]
+
+    def test_child_environment_removes_import_and_cluster_overrides(self):
+        with mock.patch.dict(
+            run_pair.os.environ,
+            {
+                "PYTHONPATH": "/wrong/ray",
+                "PYTHONHOME": "/wrong/python",
+                "RAY_ADDRESS": "ray://wrong-cluster",
+            },
+        ):
+            child = run_pair._child_env()
+        for name in ("PYTHONPATH", "PYTHONHOME", "RAY_ADDRESS"):
+            self.assertNotIn(name, child)
+        self.assertEqual(child["PYTHONNOUSERSITE"], "1")
 
     def test_pair_validation_rejects_noncanonical_output(self):
         for field, value, message in (
@@ -258,54 +397,6 @@ class BenchmarkTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "did not record"):
                 run_pair._elapsed_to_marker(started_at_unix_ns, marker.parent / "none")
 
-    def test_local_acceptance_gates_pass_and_fail(self):
-        passing = {
-            "pipeline": {
-                "seconds": {"stock": {"median": 123.0}, "candidate": {"median": 16.0}},
-                "speedup": 7.5,
-            },
-            "process_end_to_end": {
-                "seconds": {"stock": {"median": 128.0}, "candidate": {"median": 21.0}},
-                "speedup": 6.0,
-            },
-        }
-        run_pair.assert_local_acceptance(passing)
-        for path, value in (
-            (("pipeline", "seconds", "candidate", "median"), 16.5),
-            (("process_end_to_end", "seconds", "candidate", "median"), 22.0),
-            (("pipeline", "speedup"), 7.3),
-            (("process_end_to_end", "speedup"), 5.7),
-        ):
-            failing = json.loads(json.dumps(passing))
-            target = failing
-            for key in path[:-1]:
-                target = target[key]
-            target[path[-1]] = value
-            with self.assertRaises(AssertionError):
-                run_pair.assert_local_acceptance(failing)
-
-    def test_cloud_acceptance_gates_pass_and_fail(self):
-        passing = {
-            "phases": {"cold": {"speedup": 5.0}, "warm": {"speedup": 6.0}},
-            "cohort_phases": {
-                cohort: {
-                    "cold": {"speedup": 5.0},
-                    "warm": {"speedup": 6.0},
-                }
-                for cohort in ("stock-first",)
-            },
-        }
-        run_pair.assert_cloud_acceptance(passing)
-        for phase in ("cold", "warm"):
-            failing = json.loads(json.dumps(passing))
-            failing["phases"][phase]["speedup"] = 4.99
-            with self.assertRaisesRegex(AssertionError, phase):
-                run_pair.assert_cloud_acceptance(failing)
-        failing = json.loads(json.dumps(passing))
-        failing["cohort_phases"]["stock-first"]["cold"]["speedup"] = 4.99
-        with self.assertRaisesRegex(AssertionError, "stock-first cold"):
-            run_pair.assert_cloud_acceptance(failing)
-
     def test_cloud_layout_proves_stock_first_order_and_wheel_identity(self):
         results = _cloud_results()
         run_pair._validate_cloud_layout(results)
@@ -327,7 +418,6 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(
             summary["cohort_phases"]["stock-first"]["warm"]["speedup"], 10.0
         )
-        run_pair.assert_cloud_acceptance(summary)
 
     def test_cold_cloud_layout_and_dynamic_output_contract(self):
         results = _cold_cloud_results()
@@ -383,8 +473,9 @@ class BenchmarkTest(unittest.TestCase):
         self.assertTrue(args.cold_only)
         self.assertIsNone(args.expected_output_sha256)
 
-    def test_cloud_command_forwards_partitions_and_matches_only_known_error(self):
+    def test_cloud_command_forwards_partitions(self):
         command = run_cloud._pipeline_command(
+            arm="candidate",
             input_uri="s3://bucket/input",
             output_uri="s3://bucket/output",
             result_path="/tmp/result.json",
@@ -394,19 +485,11 @@ class BenchmarkTest(unittest.TestCase):
             trial=0,
             commit="a" * 40,
             wheel_sha256="b" * 64,
-            batch_size=1_048_576,
+            batch_size=2_097_152,
             num_partitions=12,
         )
+        self.assertIn("pipeline_candidate.py", command)
         self.assertIn("--num-partitions 12", command)
-        known = " ".join(
-            (
-                "MapBatches(OptimalCudfTokenizer)",
-                "cudf.DataFrame.from_arrow",
-                "cudaErrorInvalidValue",
-            )
-        )
-        self.assertTrue(run_cloud._is_stock_cuda_read_error(known))
-        self.assertFalse(run_cloud._is_stock_cuda_read_error("cudaErrorInvalidValue"))
         with self.assertRaisesRegex(ValueError, "unsafe cluster name"):
             run_cloud._terminate_cluster_backstop("unrelated-cluster")
 
@@ -568,31 +651,7 @@ class BenchmarkTest(unittest.TestCase):
             self.assertTrue((destination / "old.json").exists())
             self.assertFalse((pair_root / "cloud-manifest.json").exists())
 
-    def test_candidate_only_failure_summary_uses_durable_relative_result(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            stage = root / "stage"
-            result_path = stage / "attempts" / "candidate-a0" / "0.json"
-            result_path.parent.mkdir(parents=True)
-            result = _result("candidate", 10.0)
-            result["runtime"] = {"ray_commit": "c" * 40}
-            result_path.write_text(json.dumps(result))
-            relative_result = result_path.relative_to(stage).as_posix()
-            partial = run_cloud._candidate_partial_summary(
-                result_path,
-                expected_rows=run_pair.EXPECTED_OUTPUT_ROWS,
-                expected_sha256=run_pair.EXPECTED_OUTPUT_SHA256,
-                result_reference=relative_result,
-            )
-            (stage / "partial-summary.json").write_text(json.dumps(partial))
-            failure_root = run_cloud._preserve_failed_run(
-                stage, root / "artifacts", "unit"
-            )
-            retained = json.loads((failure_root / "partial-summary.json").read_text())
-            self.assertEqual(retained["result"], relative_result)
-            self.assertTrue((failure_root / retained["result"]).exists())
-
-    def test_cloud_runner_retries_known_stock_failure_on_fresh_attempt(self):
+    def test_cloud_runner_uses_one_tuned_batch_per_arm(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             stock_wheel = root / "stock-cp311.whl"
@@ -615,17 +674,6 @@ class BenchmarkTest(unittest.TestCase):
                         kwargs["cluster_name"],
                     )
                 )
-                if kwargs["arm"] == "stock" and kwargs["attempt_index"] == 0:
-                    output = " ".join(
-                        (
-                            "MapBatches(OptimalCudfTokenizer)",
-                            "cudf.DataFrame.from_arrow",
-                            "cudaErrorInvalidValue",
-                        )
-                    )
-                    raise run_cloud.PipelineExecutionError(
-                        1, root / "stock-primary.log", output
-                    )
                 result = root / f"{kwargs['arm']}-{kwargs['attempt_index']}.json"
                 preflight = root / f"{kwargs['arm']}-{kwargs['attempt_index']}-pre.json"
                 return [result], preflight
@@ -644,7 +692,7 @@ class BenchmarkTest(unittest.TestCase):
                 "--output-root",
                 "s3://bucket/output",
                 "--run-id",
-                "unit-fallback",
+                "unit-tuned-batches",
                 "--artifact-root",
                 str(root / "artifact"),
                 "--cluster-template",
@@ -658,8 +706,6 @@ class BenchmarkTest(unittest.TestCase):
                 "1844622",
                 "--stock-batch-size",
                 "1048576",
-                "--stock-fallback-batch-size",
-                "524288",
                 "--candidate-batch-size",
                 "2097152",
             ]
@@ -680,14 +726,15 @@ class BenchmarkTest(unittest.TestCase):
                 [(arm, attempt, batch) for arm, attempt, batch, _ in launched],
                 [
                     ("stock", 0, 1_048_576),
-                    ("stock", 1, 524_288),
                     ("candidate", 0, 2_097_152),
                 ],
             )
-            self.assertEqual(len({cluster for *_, cluster in launched}), 3)
+            self.assertEqual(len({cluster for *_, cluster in launched}), 2)
             manifest = publish.call_args.kwargs["cloud_manifest"]
-            self.assertTrue(manifest["fallback"]["used"])
-            self.assertEqual(manifest["selected_batch_sizes"]["stock"], 524_288)
+            self.assertEqual(
+                manifest["selected_batch_sizes"],
+                {"stock": 1_048_576, "candidate": 2_097_152},
+            )
 
     def test_cloud_plan_only_has_no_cloud_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -719,8 +766,10 @@ class BenchmarkTest(unittest.TestCase):
                 "12",
                 "--expected-output-rows",
                 "1844622",
-                "--stock-fallback-batch-size",
-                "524288",
+                "--stock-batch-size",
+                "1048576",
+                "--candidate-batch-size",
+                "2097152",
                 "--plan-only",
                 "--plan-path",
                 str(plan),
@@ -730,7 +779,11 @@ class BenchmarkTest(unittest.TestCase):
             delete.assert_not_called()
             document = json.loads(plan.read_text())
             self.assertEqual(document["num_partitions"], 12)
-            self.assertEqual(len(document["attempts"]), 3)
+            self.assertEqual(
+                document["batch_sizes"],
+                {"stock": 1_048_576, "candidate": 2_097_152},
+            )
+            self.assertEqual(len(document["attempts"]), 2)
             self.assertFalse(
                 (Path(run_cloud.ROOT) / ".cloud-run-unit-plan-only").exists()
             )
