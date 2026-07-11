@@ -1,8 +1,9 @@
 # Parquet/cuDF `map_group_partitions` benchmark
 
-This benchmark compares an exact stock Ray build with the candidate Ray build
-that exposes `GroupedData.map_group_partitions()`. The two arms use separate,
-explicit entrypoints so stock Ray never has to understand the candidate API:
+This benchmark retains the original stock-versus-candidate comparison and adds
+a four-arm matrix for the physical-optimizer GPU-fusion implementation. The
+original pair continues to use separate entrypoints so stock Ray never has to
+understand the candidate API:
 
 - `pipeline_stock.py` runs the reference `groupby(...).map_groups(group_fn)`
   pipeline and must execute a hash exchange.
@@ -15,6 +16,20 @@ explicit entrypoints so stock Ray never has to understand the candidate API:
   partition-wide sequence builders.
 - `run_pair.py` alternates fresh local stock/candidate processes and validates
   their outputs and plans.
+
+The four-arm matrix reuses exactly two pipeline sources:
+
+- `pipeline_map_groups.py` runs unchanged legacy behavior on stock and modified
+  Ray.
+- `pipeline_map_group_partitions.py` runs the new API on the candidate reference
+  and modified Ray.
+- `pipeline_compat.py` is the only version-compatibility seam. It disables
+  datasource V2 for every arm, sets `enable_gpu_operator_fusion` only when the
+  field exists, and supplies `UDFProperties(preserves_partitioning=True)` only
+  when both the public type and `map_batches` keyword exist.
+- `run_matrix.py` rotates fresh subprocesses across `stock_legacy`,
+  `modified_legacy`, `candidate_reference`, and `modified_v1`, recording hashes
+  for every shared pipeline, workload, compatibility, and runner source.
 
 The candidate call intentionally contains only the optimized function:
 
@@ -80,6 +95,48 @@ These timings are a tuned-arm comparison intended to reproduce the earlier
 measurements. They compare the best recorded batch size for each implementation,
 not an isolated measurement where batch size is held constant.
 
+## Local four-arm matrix
+
+Use three dependency-identical wheel environments. The two modified arms share
+the same modified interpreter and wheel; every arm still executes in its own
+fresh process:
+
+```bash
+python run_matrix.py \
+  --stock-python /absolute/path/to/stock/bin/python \
+  --candidate-python /absolute/path/to/candidate/bin/python \
+  --modified-python /absolute/path/to/modified/bin/python \
+  --stock-commit STOCK_GIT_SHA \
+  --candidate-commit CANDIDATE_GIT_SHA \
+  --modified-commit MODIFIED_GIT_SHA \
+  --input /absolute/path/to/steady-v3-x2 \
+  --output-root /absolute/path/to/matrix-output \
+  --cluster-cpus 64 \
+  --cluster-gpus 4 \
+  --gpu-devices 0,1,2,3
+```
+
+Preflight sets and asserts `DataContext.use_datasource_v2=False` in all three
+builds. It additionally requires the exact capability split: stock has none of
+the new APIs, candidate has only `map_group_partitions`, and modified has the
+new API, fusion flag, and `UDFProperties`. The modified legacy arm records the
+fusion flag as false; modified V1 records it as true.
+
+Matrix validation requires identical dependencies, input identity, shared
+source hashes, and canonical output across all four arms. It also requires:
+
+- both legacy arms to execute the stock hash exchange;
+- candidate reference to execute its single monolithic optimized operator;
+- modified V1 to execute one fused `GPU[...]` physical operator without an
+  exchange;
+- modified legacy to remain within 10% of stock;
+- modified V1 to remain within 10% of candidate, finish within 17.15 seconds,
+  and be at least 7x faster than stock.
+
+Legacy arms retain the tuned 1,048,576-row tokenizer batch; candidate and V1
+retain the tuned 2,097,152-row batch. The result labels this as a tuned-arm
+comparison.
+
 ## Acceptance contract
 
 This branch records timings but has no inherited absolute-time or speedup gate.
@@ -112,7 +169,9 @@ Run tests in an environment containing NumPy:
 ```bash
 python -m unittest discover -s tests -v
 python -m py_compile \
-  pipeline_common.py pipeline_stock.py pipeline_candidate.py \
-  workload.py run_pair.py run_cloud.py summarize_slope.py \
-  tests/test_benchmark.py
+  pipeline_common.py pipeline_compat.py \
+  pipeline_stock.py pipeline_candidate.py \
+  pipeline_map_groups.py pipeline_map_group_partitions.py \
+  workload.py run_pair.py run_matrix.py run_cloud.py summarize_slope.py \
+  tests/test_benchmark.py tests/test_matrix.py
 ```

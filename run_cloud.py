@@ -27,6 +27,7 @@ COHORTS = (("stock-first", ("stock", "candidate")),)
 CLUSTER_NAME_RE = re.compile(r"ray-elision-[a-z0-9-]+")
 BENCHMARK_FILES = (
     "pipeline_common.py",
+    "pipeline_compat.py",
     "pipeline_stock.py",
     "pipeline_candidate.py",
     "workload.py",

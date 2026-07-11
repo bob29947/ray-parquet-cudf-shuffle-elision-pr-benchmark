@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared machinery for the stock and candidate benchmark entrypoints."""
+"""Shared machinery for the two-arm and four-arm benchmark entrypoints."""
 
 from __future__ import annotations
 
@@ -29,8 +29,17 @@ from workload import (
 FAST_OPERATOR = "parquetcudfmapgrouppartitions"
 PIPELINE_SOURCES = (
     "pipeline_common.py",
+    "pipeline_compat.py",
     "pipeline_stock.py",
     "pipeline_candidate.py",
+    "workload.py",
+)
+MATRIX_PIPELINE_SOURCES = (
+    "pipeline_common.py",
+    "pipeline_compat.py",
+    "pipeline_map_groups.py",
+    "pipeline_map_group_partitions.py",
+    "run_matrix.py",
     "workload.py",
 )
 
@@ -51,7 +60,13 @@ def parse_args(
     parser.add_argument("--expected-ray-commit")
     parser.add_argument("--ray-wheel-sha256")
     parser.add_argument("--benchmark-commit", required=True)
-    parser.add_argument("--run-pair-sha256", required=True)
+    runner_hashes = parser.add_mutually_exclusive_group(required=True)
+    runner_hashes.add_argument("--run-pair-sha256")
+    runner_hashes.add_argument("--run-matrix-sha256")
+    parser.add_argument(
+        "--expected-map-group-partitions-api",
+        choices=("true", "false"),
+    )
     parser.add_argument("--actors", type=int, default=4)
     parser.add_argument("--num-partitions", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=default_batch_size)
@@ -93,10 +108,15 @@ def parse_args(
         character not in "0123456789abcdef" for character in args.benchmark_commit
     ):
         parser.error("--benchmark-commit must be a 40-character Git SHA")
-    if len(args.run_pair_sha256) != 64 or any(
-        character not in "0123456789abcdef" for character in args.run_pair_sha256
+    runner_name = "run_matrix.py" if args.run_matrix_sha256 else "run_pair.py"
+    runner_sha256 = args.run_matrix_sha256 or args.run_pair_sha256
+    if len(runner_sha256) != 64 or any(
+        character not in "0123456789abcdef" for character in runner_sha256
     ):
-        parser.error("--run-pair-sha256 must be a lowercase SHA-256 digest")
+        option_name = runner_name[:-3].replace("_", "-")
+        parser.error(
+            f"--{option_name}-sha256 must be a lowercase SHA-256 digest"
+        )
     return args
 
 
@@ -133,13 +153,23 @@ def semantic_configuration(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
-def build_tokenized(args: argparse.Namespace):
-    """Build the read and tokenizer prefix shared by both benchmark arms."""
+def build_tokenized(
+    args: argparse.Namespace,
+    *,
+    map_batches_compat_kwargs: Mapping[str, object] | None = None,
+):
+    """Build the read and tokenizer prefix shared by every benchmark arm."""
     import ray.data as ray_data
     from ray.data.context import DataContext, ShuffleStrategy
 
     DataContext.get_current().shuffle_strategy = ShuffleStrategy.HASH_SHUFFLE
     source = ray_data.read_parquet(args.input, columns=list(PROJECTION))
+    compatibility_kwargs = dict(map_batches_compat_kwargs or {})
+    unknown = set(compatibility_kwargs) - {"udf_properties"}
+    if unknown:
+        raise ValueError(
+            f"unsupported map_batches compatibility keys: {sorted(unknown)}"
+        )
     return source.map_batches(
         OptimalCudfTokenizer,
         fn_constructor_kwargs={"merchant_hash_size": MERCHANT_HASH_SIZE},
@@ -148,6 +178,7 @@ def build_tokenized(args: argparse.Namespace):
         compute=ray_data.ActorPoolStrategy(size=args.actors),
         num_cpus=args.num_cpus_per_worker,
         num_gpus=args.num_gpus_per_worker,
+        **compatibility_kwargs,
     )
 
 
@@ -173,6 +204,11 @@ def plan_evidence(dataset: object, stats: str) -> dict[str, object]:
         source = "stats_text"
     normalized = [name.replace("_", "").replace("-", "").lower() for name in names]
     optimized = [name for name in normalized if FAST_OPERATOR in name]
+    gpu_operators = [
+        name
+        for name in normalized
+        if "gpu[" in name or "actorpoolgpuoperator" in name
+    ]
     exchanges = [
         name
         for name in normalized
@@ -185,6 +221,8 @@ def plan_evidence(dataset: object, stats: str) -> dict[str, object]:
         "source": source,
         "operator_names": names,
         "optimizer_operator_count": len(optimized),
+        "gpu_operator_count": len(gpu_operators),
+        "gpu_operator_names": gpu_operators,
         "exchange_operator_names": exchanges,
     }
 
@@ -344,6 +382,7 @@ def run_pipeline(
     build_pipeline: Callable[[argparse.Namespace], object],
     *,
     execution_api: str,
+    enable_gpu_operator_fusion: bool = False,
     argv: list[str] | None = None,
 ) -> int:
     """Run one explicit benchmark arm and persist its evidence."""
@@ -354,20 +393,41 @@ def run_pipeline(
         1_048_576 if execution_api == "map_groups" else 2_097_152
     )
     args = parse_args(argv, default_batch_size=default_batch_size)
-    run_pair_sha256 = _sha256(Path(__file__).with_name("run_pair.py"))
-    if run_pair_sha256 != args.run_pair_sha256:
+    if args.run_matrix_sha256:
+        runner_name = "run_matrix.py"
+        expected_runner_sha256 = args.run_matrix_sha256
+        source_files = MATRIX_PIPELINE_SOURCES
+    else:
+        runner_name = "run_pair.py"
+        expected_runner_sha256 = args.run_pair_sha256
+        source_files = PIPELINE_SOURCES
+    runner_sha256 = _sha256(Path(__file__).with_name(runner_name))
+    if runner_sha256 != expected_runner_sha256:
         raise RuntimeError(
-            "run_pair.py hash differs from the clean benchmark provenance"
+            f"{runner_name} hash differs from the clean benchmark provenance"
         )
     benchmark_provenance = {
         "git_commit": args.benchmark_commit,
-        "run_pair_sha256": run_pair_sha256,
+        runner_name.replace(".py", "_sha256"): runner_sha256,
     }
+    from pipeline_compat import configure_data_context
+
+    context_evidence = configure_data_context(
+        enable_gpu_operator_fusion=enable_gpu_operator_fusion
+    )
+    context_evidence["udf_properties_applied"] = (
+        execution_api == "map_group_partitions"
+        and bool(context_evidence["udf_properties_supported"])
+    )
     import ray
     from ray.data.grouped_data import GroupedData
 
     api_supported = hasattr(GroupedData, "map_group_partitions")
-    expected_api_support = execution_api == "map_group_partitions"
+    expected_api_support = (
+        execution_api == "map_group_partitions"
+        if args.expected_map_group_partitions_api is None
+        else args.expected_map_group_partitions_api == "true"
+    )
     if api_supported is not expected_api_support:
         raise RuntimeError(
             f"{execution_api} entrypoint expected map_group_partitions API "
@@ -433,6 +493,7 @@ def run_pipeline(
             "input_identity": input_before,
             "execution_api": execution_api,
             "map_group_partitions_api_supported": api_supported,
+            "data_context": context_evidence,
             "pipeline_elapsed_s": elapsed,
             "logical_digest": logical_digest,
             "plan": plan_evidence(dataset, stats),
@@ -452,7 +513,7 @@ def run_pipeline(
             "dependencies": dependency_versions(),
             "source_sha256": {
                 name: _sha256(Path(__file__).with_name(name))
-                for name in PIPELINE_SOURCES
+                for name in source_files
             },
             "benchmark_provenance": benchmark_provenance,
         }
