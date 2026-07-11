@@ -409,13 +409,26 @@ class MatrixBenchmarkTest(unittest.TestCase):
         results = _matrix_results()
         results["modified_v1"][0]["pipeline_elapsed_s"] = 20.0
 
-        with self.assertRaisesRegex(AssertionError, "candidate by >10%"):
+        with self.assertRaisesRegex(AssertionError, "regresses candidate by >10%"):
             run_matrix.validate_and_summarize(results)
 
         summary = run_matrix.validate_and_summarize(
             results, enforce_performance_gates=False
         )
         self.assertFalse(summary["performance_gates"]["enforced"])
+
+    def test_matrix_performance_gate_accepts_a_v1_improvement(self):
+        results = _matrix_results()
+        results["modified_v1"][0]["pipeline_elapsed_s"] = 5.0
+
+        summary = run_matrix.validate_and_summarize(results)
+
+        self.assertLess(
+            summary["performance_gates"]["observed"][
+                "modified_v1_relative_to_candidate"
+            ],
+            0,
+        )
 
     def test_partition_preservation_signature_is_the_only_compat_keyword(self):
         signature = inspect.signature(

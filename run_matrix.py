@@ -28,7 +28,8 @@ EXPECTED_OUTPUT_SHA256 = (
 )
 LEGACY_BATCH_SIZE = 1_048_576
 NEW_API_BATCH_SIZE = 2_097_152
-RELATIVE_TOLERANCE = 0.10
+LEGACY_RELATIVE_TOLERANCE = 0.10
+V1_MAX_RELATIVE_REGRESSION = 0.10
 V1_MAX_SECONDS = 17.15
 V1_MIN_SPEEDUP = 7.0
 
@@ -709,13 +710,19 @@ def validate_and_summarize(
         ),
     }
     if enforce_performance_gates:
-        if abs(gates["modified_legacy_relative_to_stock"]) > RELATIVE_TOLERANCE:
+        if (
+            abs(gates["modified_legacy_relative_to_stock"])
+            > LEGACY_RELATIVE_TOLERANCE
+        ):
             raise AssertionError(
                 "modified legacy performance differs from stock by >10%"
             )
-        if abs(gates["modified_v1_relative_to_candidate"]) > RELATIVE_TOLERANCE:
+        if (
+            gates["modified_v1_relative_to_candidate"]
+            > V1_MAX_RELATIVE_REGRESSION
+        ):
             raise AssertionError(
-                "modified V1 performance differs from candidate by >10%"
+                "modified V1 performance regresses candidate by >10%"
             )
         if gates["modified_v1_seconds"] > V1_MAX_SECONDS:
             raise AssertionError("modified V1 median exceeds 17.15 seconds")
@@ -732,7 +739,8 @@ def validate_and_summarize(
         "timing_seconds": timing,
         "performance_gates": {
             "enforced": enforce_performance_gates,
-            "relative_tolerance": RELATIVE_TOLERANCE,
+            "legacy_relative_tolerance": LEGACY_RELATIVE_TOLERANCE,
+            "v1_max_relative_regression": V1_MAX_RELATIVE_REGRESSION,
             "v1_max_seconds": V1_MAX_SECONDS,
             "v1_min_speedup": V1_MIN_SPEEDUP,
             "observed": gates,

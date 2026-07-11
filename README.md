@@ -130,8 +130,10 @@ source hashes, and canonical output across all four arms. It also requires:
 - modified V1 to execute one fused `GPU[...]` physical operator without an
   exchange;
 - modified legacy to remain within 10% of stock;
-- modified V1 to remain within 10% of candidate, finish within 17.15 seconds,
-  and be at least 7x faster than stock.
+- modified V1 to regress candidate by no more than 10%, finish within 17.15
+  seconds, and be at least 7x faster than stock. Faster V1 results are accepted;
+  the gate protects against modularization regressions rather than requiring an
+  artificial slowdown to match the monolithic reference.
 
 Legacy arms retain the tuned 1,048,576-row tokenizer batch; candidate and V1
 retain the tuned 2,097,152-row batch. The result labels this as a tuned-arm
