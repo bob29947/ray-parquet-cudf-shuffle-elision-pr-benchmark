@@ -91,6 +91,14 @@ GPUs 0-3, four tokenizer actors, and eight group partitions. The stock arm uses
 default. Output directories are removed after validation; result JSON, logs,
 and the comparison summary are atomically retained below `artifacts/current/`.
 
+The upstream steady-state project documents a known large-batch stock-Ray
+failure at Arrow-to-cuDF conversion (`cudaErrorInvalidValue`): its 2x stock
+cohort completed only 3 of 5 attempts, and its 4x stock path also failed after
+halving to 1,048,576 rows. A repeated matrix can therefore fail in a legacy arm
+even when the new V1 trials are healthy. Such a run is not promoted; use the
+retained complete matrix artifact for acceptance and report any incomplete
+statistical attempt separately rather than retrying inside a pipeline.
+
 These timings are a tuned-arm comparison intended to reproduce the earlier
 measurements. They compare the best recorded batch size for each implementation,
 not an isolated measurement where batch size is held constant.
