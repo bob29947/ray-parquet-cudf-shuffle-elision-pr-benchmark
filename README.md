@@ -147,6 +147,15 @@ Legacy arms retain the tuned 1,048,576-row tokenizer batch; candidate and V1
 retain the tuned 2,097,152-row batch. The result labels this as a tuned-arm
 comparison.
 
+For composition validation, the new-API entrypoint also accepts
+`--gpu-map-count 1`, `3`, or `10`. Counts above one insert semantically neutral
+partition-preserving cuDF maps before `map_group_partitions`. The TFM partition
+UDF produces the terminal NumPy tensor batch, so placing a cuDF map after it
+would not be a semantically valid identity operation. The default remains one
+for the measured four-arm performance gate. Run the modified V1 entrypoint
+separately with 3 and 10 to require the same schema, row count, digest, and
+single fused GPU stage without changing the primary timing cohort.
+
 ## Acceptance contract
 
 This branch records timings but has no inherited absolute-time or speedup gate.

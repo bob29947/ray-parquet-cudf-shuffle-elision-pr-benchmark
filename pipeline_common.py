@@ -70,6 +70,7 @@ def parse_args(
     parser.add_argument("--actors", type=int, default=4)
     parser.add_argument("--num-partitions", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=default_batch_size)
+    parser.add_argument("--gpu-map-count", type=int, choices=(1, 3, 10), default=1)
     parser.add_argument("--num-cpus-per-worker", type=float, default=1.0)
     parser.add_argument("--num-gpus-per-worker", type=float, default=1.0)
     parser.add_argument("--cluster-cpus", type=int, default=64)
@@ -129,6 +130,7 @@ def semantic_configuration(args: argparse.Namespace) -> dict[str, object]:
         "actors": args.actors,
         "num_partitions": args.num_partitions,
         "batch_size": args.batch_size,
+        "gpu_map_count": args.gpu_map_count,
         "worker_resources": {
             "num_cpus": args.num_cpus_per_worker,
             "num_gpus": args.num_gpus_per_worker,

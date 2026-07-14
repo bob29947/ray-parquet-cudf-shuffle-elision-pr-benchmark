@@ -154,7 +154,7 @@ class MatrixBenchmarkTest(unittest.TestCase):
         grouped = tokenized.groupby.return_value
         grouped.map_group_partitions.return_value = "new-api"
         properties = object()
-        args = mock.Mock(num_partitions=8)
+        args = mock.Mock(num_partitions=8, gpu_map_count=1)
         with (
             mock.patch.object(
                 pipeline_map_group_partitions,
@@ -176,6 +176,33 @@ class MatrixBenchmarkTest(unittest.TestCase):
             workload.build_sequences_partition_gpu
         )
         self.assertEqual(result, "new-api")
+
+    def test_new_api_pipeline_builds_semantically_neutral_1_3_10_map_variants(self):
+        for map_count in (1, 3, 10):
+            tokenized = mock.Mock()
+            grouped = tokenized.groupby.return_value
+            grouped.map_group_partitions.return_value = mock.Mock()
+            args = mock.Mock(num_partitions=8, gpu_map_count=map_count)
+            with (
+                mock.patch.object(
+                    pipeline_map_group_partitions,
+                    "partition_preservation_kwargs",
+                    return_value={},
+                ),
+                mock.patch.object(
+                    pipeline_map_group_partitions,
+                    "build_tokenized",
+                    return_value=tokenized,
+                ),
+                mock.patch.object(
+                    pipeline_map_group_partitions,
+                    "_identity_map",
+                    side_effect=lambda dataset, *_: dataset,
+                ) as identity_map,
+            ):
+                pipeline_map_group_partitions.build_pipeline(args)
+
+            self.assertEqual(identity_map.call_count, map_count - 1)
 
     def test_modified_compatibility_sets_flag_and_udf_property(self):
         context = SimpleNamespace(

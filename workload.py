@@ -117,6 +117,13 @@ def _vocab_layout(merchant_hash_size: int) -> dict[str, int]:
     return offsets
 
 
+class IdentityCudfMap:
+    """Semantically neutral GPU map used by the 1/3/10-map fusion variants."""
+
+    def __call__(self, batch):
+        return batch
+
+
 class OptimalCudfTokenizer:
     """Row-preserving, data-independent, GPU transaction tokenizer."""
 
