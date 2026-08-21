@@ -218,6 +218,20 @@ Focused Ray planner/selector/backend tests pass (142 tests), including a real
 four-range/two-actor V100 equality and reuse test. The dependency-light
 external harness suite passes 55 tests.
 
+## Historical x2 single-batch observation
+
+A separate historical x2/single-batch cloud observation, retained for the
+presentation cohort, measured warm pipeline medians of **110.570 s** for stock
+Ray and **14.199 s** for the optimized range-partition pipeline: **7.787x**
+faster and **87.2%** less elapsed time.  Its receipt records identical
+application arguments and source, cluster shape, input inventory, non-Ray
+dependencies, semantic configuration, and logical output
+(`1,229,748` rows with matching digest).
+
+This observation is not the stability-tuned four-node headline above.  The
+sanitized machine-readable receipt is
+[cloud-x2-single-b1m-summary.json](benchmark/review_artifacts/cloud-x2-single-b1m-summary.json).
+
 ## Acceptance boundary
 
 - Exact same-code/config and logical-digest gates pass for the 2x hash pair.
