@@ -1,0 +1,44 @@
+{
+  "base": {
+    "cold_pipeline_elapsed_s": 100.72209700799999,
+    "cold_process_end_to_end_s": 101.78549957300004,
+    "ray_commit": "85bdbaa879fc6a78c5d80256bb677fe2fb297430",
+    "ray_wheel_sha256": "a029e177155d08c4c1a85d5996a87b90f3be3bb31972f533595b36babc1965c3",
+    "warm_pipeline_elapsed_s": {
+      "max": 110.85511828599999,
+      "median": 110.56961427099998,
+      "min": 95.97530723399996
+    }
+  },
+  "logical_output": {
+    "algorithm": "sha256-sorted-row-sha256-v1",
+    "rows": 1229748,
+    "sha256": "cd440f692ed6e69f3980600a73afdb730b29ec67a8725bfbb484cc0b15edec85"
+  },
+  "optimized": {
+    "cold_pipeline_elapsed_s": 17.746316632000003,
+    "cold_process_end_to_end_s": 18.799837380999975,
+    "ray_commit": "0f3d23377b499a7b088837d471ae44c604844719",
+    "ray_wheel_sha256": "77531ccd22d626c3e502a2192a230f31746b703f6f3ffaa7271cf85bf4f0f68a",
+    "warm_pipeline_elapsed_s": {
+      "max": 18.598809851999988,
+      "median": 14.198908810999967,
+      "min": 13.41916016099998
+    }
+  },
+  "plan_sha256": "7f234766a59da6a8fa9c381923fa335b0f26895720d0091ab521a52c116827d0",
+  "same_application_argv": true,
+  "same_application_source": true,
+  "same_cluster_hardware_shape": true,
+  "same_input_inventory": true,
+  "same_logical_output": true,
+  "same_non_ray_dependencies": true,
+  "same_semantic_configuration": true,
+  "schema_version": 1,
+  "speedup": {
+    "cold": 5.67566211606857,
+    "cold_process_end_to_end": 5.414169149987935,
+    "warm_median": 7.787190955500829
+  },
+  "status": "success"
+}
